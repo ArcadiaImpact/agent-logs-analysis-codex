@@ -127,7 +127,7 @@ def key_save(args):
     if not sys.stdin.isatty():
         raise SystemExit("key-save must be run by you in your own terminal, so the key is typed hidden and never "
                          "appears in a chat or a transcript.")
-    key = getpass.getpass("Paste the API key from the research team (input is hidden), then press Enter: ").strip()
+    key = getpass.getpass("Paste the API key your organisation gave you for this study (input is hidden), then press Enter: ").strip()
     if not key.startswith("sk-ant-"):
         raise SystemExit("that does not look like an Anthropic API key (it should start with sk-ant-). Nothing saved.")
     os.makedirs(os.path.dirname(KEY_FILE), exist_ok=True)
@@ -156,7 +156,7 @@ def key_check(args):
         raise SystemExit("key-check FAILED: a test judge call on the saved key did not work. Likely causes: the key was "
                          "mistyped, revoked or out of budget, or there is no network."
                          f"\n  Detail: {str(ex)[-300:]}")
-    print(f"key-check: ok. Judge calls will be billed to the supplied key, not to your plan (test call ${cost:.4f}).")
+    print(f"key-check: ok. Judge calls will be billed to the API key your organisation gave you for this study, not to your plan (test call ${cost:.4f}).")
 
 
 # ---------------------------------------------------------------- estimate and analyze
@@ -220,7 +220,7 @@ def estimate(args):
     print(f"estimate: {est['sessions']} sessions, {est['turns']} turns, {est['text_mchars']} million characters of transcript, "
           f"{meta['since']} to {meta['until']} (UTC)")
     print(f"estimate: judging should cost about ${usd:.0f} (roughly ${est['usd_low']:.0f} to ${est['usd_high']:.0f}), "
-          + ("billed to the organisation that owns this Slack workspace" if tag else "billed to the research team's key")
+          + ("billed to the organisation that owns this Slack workspace" if tag else "billed to the API key your organisation gave you for this study (Arcadia Impact reimburses your organisation)")
           + ", and take from a few minutes to an hour")
     mem = pl.free_memory()
     print("estimate: " + (f"{mem[0] / 2 ** 30:.1f} GB of memory free; " if mem else "") + pl.GATE.describe())
