@@ -54,7 +54,7 @@ Slack connector).
    **How it works:**
 
    - **Your logs stay on this machine.** Raw logs never reach the Arcadia Impact Alignment Team.
-   - **API cost.** To label your work, the text of your logs is sent to the API of the company that issued the API key your organisation gave you for this study: Anthropic's for an Anthropic key, OpenRouter's for an OpenRouter key (it passes the text on to Anthropic only, with data retention off), OpenAI's for an OpenAI key. Text that looks like a password or API key is removed first. Arcadia Impact reimburses your organisation.
+   - **API cost.** To label your work, the text of your logs is sent to the API of the company that issued the API key your organisation gave you for this study: Anthropic's for an Anthropic key, OpenRouter's for an OpenRouter key (it passes the text on to Anthropic only; Anthropic may keep it for a limited time under its standard API terms), OpenAI's for an OpenAI key. Text that looks like a password or API key is removed first. Arcadia Impact reimburses your organisation.
 
    **Outputs:**
 
@@ -71,9 +71,10 @@ Slack connector).
    `---- message for the participant ----` and `---- end ----`, copied exactly in the same way as the opening text. Do
    not show the marker lines. Wait for them to say it is done. Then run `key-check`. If it fails, show the message and
    stop. It prints which company's API the text of their logs will be sent to (Anthropic's, OpenRouter's or OpenAI's:
-   the key decides) and the judge model: tell them both, in those words. If it is OpenRouter's API, also say that
-   OpenRouter passes the text on to Anthropic only, with data retention off. If it is OpenAI's or OpenRouter's API,
-   ask them to confirm that they are fine with it before you go on; if they are not, run `key-delete` and stop.
+   the key decides) and the judge model: tell them both, in those words. If it is OpenRouter's API, `key-check`
+   also prints a sentence that starts "With an OpenRouter key": show it to them exactly as printed, then go on without
+   asking. If it is OpenAI's API, ask them to confirm that they are fine with it before you go on; if they are not,
+   run `key-delete` and stop.
 
 3. **Estimate, and the final yes.** Run `estimate`. Your whole next message is the text it printed between the lines
    `---- message for the participant ----` and `---- end ----`, copied exactly in the same way as the opening text. Do
