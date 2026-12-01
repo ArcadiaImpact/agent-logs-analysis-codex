@@ -169,10 +169,10 @@ def thread_text_messages(text, root):
     return out
 
 
-def collect(transcript, out, me, claude=None, days=30, other_people=False, scrub=lambda s: s, now=None, max_threads=None):
+def collect(transcript, out, me, claude=None, days=30, other_people=False, scrub=lambda s: s, now=None):
     """Write threads/, raw/ and index.json under out; return the index (counts only). Slack results are taken from
-    the session's record and from the records of the helpers it started. max_threads: keep at most this many threads,
-    the newest (a backstop; the skill tells the reader to stop there, since reading is what costs)."""
+    the session's record and from the records of the helpers it started. Every thread of the window is kept: there
+    is no limit on how many (a limit of 40 was tried and dropped on 2026-11-27)."""
     threads, stats, raw = collections.defaultdict(dict), collections.Counter(), []
     found_by_search, read = set(), set()
     sources = [(transcript, "main")] + [(p, "helper") for p in helper_records(transcript)]
@@ -216,10 +216,6 @@ def collect(transcript, out, me, claude=None, days=30, other_people=False, scrub
             stats["dropped_" + why] += 1
             continue
         keep.append((channel, root, ordered))
-    if max_threads is not None and len(keep) > max_threads:   # the newest are kept
-        keep.sort(key=lambda k: float(k[1]), reverse=True)
-        stats["dropped_over_the_limit"] = len(keep) - max_threads
-        keep = sorted(keep[:max_threads])
     for channel, root, ordered in keep:
         kept, alias = [], {}
         for m in ordered:
@@ -242,13 +238,13 @@ def collect(transcript, out, me, claude=None, days=30, other_people=False, scrub
         os.makedirs(os.path.join(out, "raw"), exist_ok=True)
         for i, text in enumerate(raw):
             open(os.path.join(out, "raw", f"{i}.txt"), "w").write(scrub(text))
-    if found_by_search:   # what the search returned against what was read: a thread over the reading limit shows here
+    if found_by_search:   # what the search returned against what was read: a thread the reader missed shows here
         stats["threads_found_by_search"] = len(found_by_search)
         stats["threads_read"] = len(found_by_search & read)
         stats["threads_not_read"] = len(found_by_search - read)
     summary = dict(threads=len(index), channels=len({t["channel"] for t in index}), messages=sum(t["messages"] for t in index),
                    from_others=sum(t["others"] for t in index), other_people_text_included=bool(other_people),
-                   window_days=days, max_threads=max_threads, counts=dict(stats), thread_list=index)
+                   window_days=days, counts=dict(stats), thread_list=index)
     with open(os.path.join(out, "index.json"), "w") as fh:
         json.dump(summary, fh, indent=1)
     return summary

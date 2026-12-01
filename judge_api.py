@@ -1,4 +1,5 @@
-"""One judge call as one request to the Claude Messages API, with Python's standard library only.
+"""One judge call as one request to a model API, with Python's standard library only: Claude's Messages API, or
+OpenAI's Responses API when the key is an OpenAI key (2026-11-27; "The OpenAI path" below).
 
 Until 2026-11-27 every judge call started a `claude -p` program (170 to 190 MB each, one API request, then exit). A call
 is now an HTTP request from a thread: no program to start, nothing to install, and no dependence on the Claude Code
@@ -18,6 +19,14 @@ Errors:
   ApiError   anything else (a refused request, a declined or cut-off answer, a timeout): an ordinary failed call.
 
 The key goes in the x-api-key header and nowhere else. The address can be changed for tests, to this machine only.
+
+The OpenAI path. The key says which company's API is called (provider_of): a key that starts with sk-ant- is
+Anthropic's, any other key that starts with sk- is OpenAI's. A key is only ever sent to the company that issued it.
+The same judge prompt, schema and effort go out in OpenAI's own request shape (request_body_openai), the answer is read
+from OpenAI's reply (_answer_openai) and comes back as the same dictionary, and the token counts are renamed to the
+names used for Claude (_usage_openai), so the code that prices and records a call is the same for both. The key goes in
+the Authorization header and nowhere else. Field names and error codes are from OpenAI's API reference and its guides
+on structured outputs, prompt caching, error codes and spend limits, read 2026-11-27.
 """
 import json
 import os
@@ -28,8 +37,11 @@ import urllib.parse
 import urllib.request
 
 API_URL = "https://api.anthropic.com/v1/messages"
+OPENAI_URL = "https://api.openai.com/v1/responses"
+URLS = {"anthropic": API_URL, "openai": OPENAI_URL}
 API_VERSION = "2026-10-21"
 MAX_TOKENS = 16000                 # the answers are short; thinking counts toward this too
+OPENAI_MAX_TOKENS = 32000          # reasoning counts toward this too; OpenAI's reasoning guide says to leave at least 25,000
 WAITS = (2, 5, 15, 30, 60, 60)     # seconds before each new try of a busy request, when the API names no wait
 LONGEST_WAIT = 120
 
@@ -47,12 +59,34 @@ class BadKey(RuntimeError):
     """The API did not accept the key."""
 
 
-def api_url():
-    """The Messages API address. CCUSAGE_API_URL changes it for tests, and only to this machine: any other address
+NAMES = {"anthropic": "an Anthropic", "openai": "an OpenAI"}
+
+
+def provider_of(key):
+    """'anthropic' or 'openai': the company whose API this key is for, read from how the key starts. CCUSAGE_JUDGE_PROVIDER
+    names it for a key that starts neither way; it cannot send a key to the other company."""
+    key = key or ""
+    named = "anthropic" if key.startswith("sk-ant-") else "openai" if key.startswith("sk-") else None
+    forced = os.environ.get("CCUSAGE_JUDGE_PROVIDER")
+    if forced and forced not in URLS:
+        raise ApiError(f"CCUSAGE_JUDGE_PROVIDER must be one of: {', '.join(URLS)}")
+    if forced and named and named != forced:
+        raise BadKey(f"the key is {NAMES[named]} key but CCUSAGE_JUDGE_PROVIDER says {forced}: a key is only sent to the company that issued it")
+    return forced or named or "anthropic"
+
+
+def provider_of_model(model):
+    """'anthropic' or 'openai' from a model name, or None when the name says neither."""
+    m = (model or "").lower()
+    return "anthropic" if "claude" in m else "openai" if m.startswith("gpt-") else None
+
+
+def api_url(provider="anthropic"):
+    """The API address. CCUSAGE_API_URL changes it for tests, and only to this machine: any other address
     is refused, so a stray setting cannot send the key somewhere else."""
     url = os.environ.get("CCUSAGE_API_URL")
     if not url:
-        return API_URL
+        return URLS[provider]
     host = urllib.parse.urlparse(url).hostname
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ApiError("CCUSAGE_API_URL may only point at this machine (127.0.0.1 or localhost); it is for tests")
@@ -85,13 +119,40 @@ def request_body(system, schema, prompt, model, effort):
             "output_config": {"effort": effort}}
 
 
+def request_body_openai(system, schema, prompt, model, effort):
+    """The same judge call for OpenAI's Responses API. The judge's system prompt is a developer message at the start
+    of the input, not the top-level `instructions`: the newest models put `instructions` after the input, where it is
+    never read from the prompt cache, and the questions on one task share that text. The answer is asked for as
+    Structured Outputs with the judge's schema (strict: every schema in the kit lists all its fields as required and
+    allows no others, as strict mode demands). store false: OpenAI does not keep the request and the answer as a stored
+    response. No sampling settings, as for Claude; prompt caching is automatic."""
+    text = lambda role, s: {"role": role, "content": [{"type": "input_text", "text": s}]}   # noqa: E731
+    return {"model": model, "max_output_tokens": OPENAI_MAX_TOKENS, "store": False,
+            "input": [text("developer", system), text("user", prompt)],
+            "reasoning": {"effort": effort},
+            "text": {"format": {"type": "json_schema", "name": "judge_answer", "schema": schema, "strict": True}}}
+
+
 def _error(status, raw):
-    """(type, message, code) from an error response body."""
+    """(type, message, code) from an error response body (Claude: error.details.error_code; OpenAI: error.code)."""
     try:
         e = json.loads(raw).get("error") or {}
     except (ValueError, AttributeError):
         return None, raw[:300], None
-    return e.get("type"), str(e.get("message") or "")[:300], (e.get("details") or {}).get("error_code")
+    return e.get("type"), str(e.get("message") or "")[:300], e.get("code") or (e.get("details") or {}).get("error_code")
+
+
+# OpenAI: the account cannot pay or is over a cap. They come as 429 like a rate limit, and waiting does not help.
+OPENAI_NO_MONEY = {"insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached", "organization_spend_limit_exceeded",
+                   "project_spend_limit_exceeded", "organization_usage_limit_exceeded"}
+
+
+def _cannot_pay(provider, status, kind, msg, code):
+    if status == 402:
+        return True
+    if provider == "openai":
+        return kind in OPENAI_NO_MONEY or code in OPENAI_NO_MONEY
+    return code == "enforced_spend_limit_reached" or "credit balance is too low" in msg.lower()
 
 
 def _answer(d):
@@ -117,6 +178,43 @@ def _answer(d):
     return out
 
 
+def _answer_openai(d):
+    """The answer from a Responses API reply: the text of its message, which Structured Outputs holds to the schema."""
+    status, why = d.get("status"), (d.get("incomplete_details") or {}).get("reason")
+    if status == "incomplete" and why == "max_output_tokens":
+        raise ApiError("the answer was cut off at the token limit")
+    if status != "completed":
+        e = d.get("error") or {}
+        raise ApiError(f"the model did not finish its answer ({status}: {why or e.get('code') or 'no reason given'}) {str(e.get('message') or '')[:200]}".rstrip())
+    parts = [p for item in d.get("output") or [] if item.get("type") == "message" and item.get("phase") != "commentary"
+             for p in item.get("content") or []]
+    for p in parts:
+        if p.get("type") == "refusal":
+            raise ApiError(f"the model declined to answer ({str(p.get('refusal') or 'no reason given')[:200]})")
+    text = "".join(p.get("text") or "" for p in parts if p.get("type") == "output_text")
+    try:
+        out = json.loads(text)
+    except ValueError:
+        raise ApiError(f"the answer was not JSON: {text[:200]}") from None
+    if not isinstance(out, dict) or not out:
+        raise ApiError("the answer was empty")
+    return out
+
+
+def _usage_openai(u):
+    """OpenAI's token counts under the names used for Claude's, so one price function and one set of record fields
+    serve both. OpenAI counts tokens read from the cache and tokens written to it inside input_tokens (ordinary input =
+    input_tokens - cached_tokens - cache_write_tokens, its prompt-caching guide), and reasoning inside output_tokens;
+    Claude reports each apart. reasoning_tokens is kept as OpenAI gives it: part of output_tokens, not added to it.
+    A cache write is priced at 1.25x input, OpenAI's rate for its default 30-minute cache and the same multiple as
+    Claude's 5-minute write; the 12-hour cache (2.5x) is never asked for."""
+    det = u.get("input_tokens_details") or {}
+    read, write = det.get("cached_tokens") or 0, det.get("cache_write_tokens") or 0
+    return {"input_tokens": max(0, (u.get("input_tokens") or 0) - read - write), "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": write, "output_tokens": u.get("output_tokens") or 0,
+            "reasoning_tokens": (u.get("output_tokens_details") or {}).get("reasoning_tokens") or 0}
+
+
 NUDGE = f"Call the {TOOL_NAME} tool now with your final answer."
 
 
@@ -127,12 +225,21 @@ def _add(a, b):
 
 
 def call(system, schema, prompt, model, effort, timeout, key, on_busy=None, sleep=time.sleep):
-    """One judge call. Returns (answer, usage): the answer as the schema describes it, and the API's token counts.
+    """One judge call. Returns (answer, usage): the answer as the schema describes it, and the API's token counts
+    (under Claude's names for both companies). The key decides which API is called (provider_of).
     on_busy(status) is called each time the API says it is busy (429, 529, 5xx; None for a dropped connection).
     A model that answers in text where the answer tool was expected is asked once more, in the same conversation, to
     call the tool (seen once in 52 calls, 2026-11-27). An ApiError about an answer carries .usage: the call was paid for."""
     if not key:
         raise BadKey("no API key")
+    if provider_of(key) == "openai":
+        d = _post(request_body_openai(system, schema, prompt, model, effort), timeout, key, on_busy, sleep, "openai")
+        usage = _usage_openai(d.get("usage") or {})
+        try:
+            return _answer_openai(d), usage
+        except ApiError as e:
+            e.usage = usage
+            raise
     body = request_body(system, schema, prompt, model, effort)
     d = _post(body, timeout, key, on_busy, sleep)
     usage = d.get("usage") or {}
@@ -147,12 +254,12 @@ def call(system, schema, prompt, model, effort, timeout, key, on_busy=None, slee
         raise
 
 
-def _post(body, timeout, key, on_busy, sleep):
+def _post(body, timeout, key, on_busy, sleep, provider="anthropic"):
     """Send one request and return the API's reply, waiting out the times it is busy."""
     data = json.dumps(body).encode()
-    headers = {"x-api-key": key, "anthropic-version": API_VERSION, "content-type": "application/json",
-               "user-agent": "agent-logs-analysis"}
-    url = api_url()
+    auth = {"authorization": f"Bearer {key}"} if provider == "openai" else {"x-api-key": key, "anthropic-version": API_VERSION}
+    headers = dict(auth, **{"content-type": "application/json", "user-agent": "agent-logs-analysis"})
+    url = api_url(provider)
     last = ""
     for attempt in range(len(WAITS) + 1):
         wait = WAITS[min(attempt, len(WAITS) - 1)]
@@ -167,8 +274,10 @@ def _post(body, timeout, key, on_busy, sleep):
             after = e.headers.get("retry-after") if e.headers else None
             if status in (401, 403):
                 raise BadKey(f"the API did not accept the key ({last})") from None
-            if status == 402 or code == "enforced_spend_limit_reached" or "credit balance is too low" in msg.lower():
+            if _cannot_pay(provider, status, kind, msg, code):
                 raise Limit(f"the account cannot pay for this call ({last})") from None
+            if provider == "openai" and code == "model_not_found":   # every call would fail the same way: stop the run
+                raise BadKey(f"the key cannot use the judge model {body.get('model')}: its project may not allow the model ({last})") from None
             if status == 429 or status >= 500:
                 try:
                     wait = min(LONGEST_WAIT, float(after)) if after else wait

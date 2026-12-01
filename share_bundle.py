@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -163,8 +164,10 @@ LEAF = r"[A-Z]{1,2}\.?\d{1,2}|other"   # a code of the intervention reasons judg
 SPLIT = OBJ(working=NUM, waiting_jobs=NUM, waiting_you=NUM, idle=NUM)
 SOURCES = ("claude_code", "codex", "claude_tag")   # where a log comes from; claude_tag: a Claude in Slack thread (conversation only)
 SOURCE_HELP = ("where the log comes from: claude_code or codex (a coding agent's own session log), or claude_tag (a Slack thread "
-               "with Claude: the conversation only, so no tool calls, tokens or cost). Filter on it to keep Claude Tag threads in or "
-               "out of a metric")
+               "with Claude: the conversation only, so no tool calls, tokens or cost, and much weaker evidence of what was done). "
+               "Filter on it to keep Slack threads in or out of a metric")
+SOURCES_HELP = ("the sources of the tasks this row covers (see `source`): claude_tag among them means some of it comes from "
+                "Slack threads with Claude")
 
 
 def source_of(session):
@@ -209,6 +212,10 @@ TABLES = collections.OrderedDict([
                                         "the main agent's interval is open too: it is waiting on the sub-agent)"),
         ("sub_spans", LIST(LIST(TS)), "the same for the turn's sub-agents, each run's own intervals (they can overlap each other and the main agent's)"),
         ("human_min", NUM, "minutes you were active for this turn (estimated from timing)"),
+        ("gap_min_raw", NUM, "for a turn you started: minutes between the agent's last activity in this session and your message, as measured "
+                             "(no cap; below zero when you wrote while the agent was still working). Empty for the session's first turn"),
+        ("gap_prev_prompt_min_raw", NUM, "for a turn you started: minutes since your previous message in any session, as measured (no cap). "
+                                         "Empty for your first message in the data"),
         ("prompt_chars", NUM, "length of the message in characters"), ("prompt_words", NUM, "length of the message in words"),
         ("out_tok", NUM, "tokens the agent wrote"), ("cost_usd", NUM, "usage at list prices"),
         ("unpriced", NUM, "replies from a model with no list price"), ("notif_turns", NUM, "background-task notices"),
@@ -233,12 +240,14 @@ TABLES = collections.OrderedDict([
         ("prompt_chars", NUM, "length of its instruction in characters"), ("models", MAP(MODEL, NUM), "output tokens by model"),
     ] + DETAIL)),
     ("interventions", ("one row per message the interventions judge labelled (messages after a task's first)", [
-        ("task_id", TASK, "the task the label counts for"), ("k", r"\d{1,4}|next", "the turn's position in the task, or 'next' for the message that opens the next task"),
+        ("task_id", TASK, "the task the label counts for"), ("source", WORDS(*SOURCES), SOURCE_HELP), ("k", r"\d{1,4}|next", "the turn's position in the task, or 'next' for the message that opens the next task"),
         ("turn", TURN, "the turn the message started (session tasks; a sub-agent run's turns are not in the turns file)"),
         ("ts", TS, "when the message was sent (UTC)"), ("prompt_chars", NUM, "length of the message in characters"),
         ("label", LABEL, "judge: the message's effect on the agent"),
         ("runner_up", LABEL + "|none", "judge: the other label it seriously considered"),
         ("answers_agent", BOOL, "judge: the message answers a question the agent asked"),
+        ("typed", BOOL, "the turn was started by you, not by an agent, a script or a schedule. Only these messages count as "
+                        "interventions and are read by the reasons judge; the others keep their label"),
         ("reason_gate", WORDS("mistake", "changed_mind", "other"),
          "reasons judge, for a correct, redirect or verify message you typed: did you step in because of a mistake by the agent, "
          "because you changed your mind, or for another reason. Empty for every other message"),
@@ -246,7 +255,8 @@ TABLES = collections.OrderedDict([
         ("reason_secondary", LIST(LEAF), "reasons judge: up to three further codes")])),
     ("outputs", ("one row per output: a deliverable or question, made of whole tasks", [
         ("output_id", TASK, "a counter for the output (O0001, ...)"), ("week", r"\d{4}-W\d{2}", "the calendar week this row covers"),
-        ("carried", BOOL, "the output carries on from an earlier week"), ("task_ids", LIST(TASK), "that week's tasks in it")])),
+        ("carried", BOOL, "the output carries on from an earlier week"), ("task_ids", LIST(TASK), "that week's tasks in it"),
+        ("sources", LIST(WORDS(*SOURCES)), SOURCES_HELP)])),
     ("sessions", ("one row per session", [
         ("session", SESSION, "an id for the session, made with a random key that stays on your machine"), ("source", WORDS(*SOURCES), SOURCE_HELP),
         ("start", TS, "first turn"), ("end", TS, "end of the last activity"), ("turns", NUM, "turns in the window"),
@@ -262,6 +272,8 @@ TABLES = collections.OrderedDict([
         ("value", NUM, "the one-question judges' answer when it is a number: hours (human time), level 0 to 5 (autonomy), corrections and redirections "
                        "counted (interventions), 0 to 3 (ask specificity); empty for the questions answered with a label or a list"),
         ("task_id", TASK, "the task judged, when the call is about one task"), ("n", NUM, "tasks or verdicts the call returned"),
+        ("sources", LIST(WORDS(*SOURCES)), "the sources of what the judge read (see `source` in the turns file); empty for a "
+                                           "superseded call"),
         ("model", MODEL, "the judge model"), ("effort", ONE_OF(EFFORTS), "its reasoning effort"), ("cost_usd", NUM, "what the call cost"),
         ("chars", NUM, "size of what the judge read, in characters"), ("cache_read", NUM, "tokens read from the prompt cache"),
         ("cache_write", NUM, "tokens written to the prompt cache"), ("tokens", MAP(VOCAB, NUM), "the call's token counts"),
@@ -275,7 +287,7 @@ KINDS, PARENTS = ("subagent", "workflow", "codex_exec", "guardian"), ("main", "a
 MANIFEST = OBJ(
     share_schema=NUM, tables=MAP(WORDS(*TABLES, "tasks"), NUM), utc_offset_minutes=NUM, platform=ONE_OF(PLATFORMS),
     python=r"\d{1,2}\.\d{1,3}\.\d{1,3}", extracted_at=TS,
-    code_sha256=MAP(VOCAB, r"[0-9a-f]{16}"), prompts_sha256=MAP(r"[A-Za-z0-9_.\-/]{1,60}", r"[0-9a-f]{16}"),
+    skill_commit=r"[0-9a-f]{12}|unknown", code_sha256=MAP(VOCAB, r"[0-9a-f]{16}"), prompts_sha256=MAP(r"[A-Za-z0-9_.\-/]{1,60}", r"[0-9a-f]{16}"),
     has_detail=BOOL, has_span_split=BOOL, tools_other_names=NUM, mcp_other_servers=NUM, mcp_tools_unnamed=NUM, bash_other_names=NUM, models_other=NUM,
     sessions=NUM, kit_sessions_excluded=NUM, sessions_without_person_prompt=NUM, legacy_episodes=BOOL,
     turns_by_initiator=MAP(INITIATOR, NUM), runs_by_kind=MAP(WORDS(*KINDS), NUM), runs_by_parent=MAP(WORDS(*PARENTS), NUM),
@@ -420,6 +432,8 @@ def build(cc, pl, I, run_id, rows):
     eps = pl.jl(pl.EPISODES)
     agents = pl.jl(pl.AGENTS)
     hm = pl.human_minutes_all(eps)
+    raw = pl.human_gaps_raw(eps)   # the gaps human_min is built from, without the cap: other definitions can be tried later
+    r3 = lambda x: None if x is None else round(x, 3)   # noqa: E731
     task_of = {i: r["task_id"] for r in rows if r["kind"] == "session" for i in r["episode_ids"]}
     by_session = collections.defaultdict(list)
     for e in eps:
@@ -428,6 +442,21 @@ def build(cc, pl, I, run_id, rows):
         se.sort(key=lambda e: e["ts"])
     next_turn = {a["id"]: b["id"] for se in by_session.values() for a, b in zip(se, se[1:])}
     t = collections.OrderedDict((name, []) for name in TABLES)
+    # Every row that is about tasks says where they come from, so Slack threads with Claude (claude_tag, much weaker
+    # evidence than a coding agent's own log) can always be told apart from the logs (2026-11-27)
+    src_task = {r["task_id"]: source_of(r["session"]) for r in rows}
+    src_unit = {r["unit"]: source_of(r["session"]) for r in rows if r.get("unit")}
+    src_ep = {e["id"]: source_of(e["session"]) for e in eps}
+
+    def sources(task_ids=(), x=None):
+        s = {src_task.get(i) for i in task_ids}
+        if x:
+            s |= {src_ep.get(i) for i in x.get("episode_ids") or []}
+            s |= {src_task.get(i) for i in (x.get("task_id"), x.get("key")) if isinstance(i, str)}
+            s.add(src_unit.get(x.get("key")) if isinstance(x.get("key"), str) else None)
+            s |= {src_task.get(v.get("task_id")) for v in x.get("verdicts") or [] if isinstance(v, dict)}
+            s |= {src_task.get(i) for o in x.get("outputs") or [] if isinstance(o, dict) for i in o.get("task_ids") or []}
+        return sorted(s - {None}) or None
 
     for e in eps:
         t["turns"].append(dict(
@@ -436,6 +465,7 @@ def build(cc, pl, I, run_id, rows):
             sub_split=r4(e["sub_split"]), runtime_h=round(e["runtime_h"], 4) if e.get("runtime_h") is not None else None,
             main_spans=e.get("main_spans", e["spans"]), sub_spans=e.get("sub_spans"),
             human_min=round(hm.get(e["id"], 0.0), 3),
+            gap_min_raw=r3(raw.get(e["id"], {}).get("gap")), gap_prev_prompt_min_raw=r3(raw.get(e["id"], {}).get("prev_prompt")),
             prompt_chars=len(e.get("prompt") or ""), prompt_words=len((e.get("prompt") or "").split()),
             out_tok=e["out_tok"], cost_usd=round(e["cost"], 5), unpriced=e.get("unpriced"), notif_turns=e.get("notif_turns"),
             interrupts=e.get("interrupts"), tool_errors=e.get("tool_errors"), subagents=e.get("subagents"),
@@ -465,6 +495,7 @@ def build(cc, pl, I, run_id, rows):
         for se in pl.all_subagent_turns(agents).values():
             turn_of.update({e["id"]: e for e in se})
             next_turn.update({a["id"]: b["id"] for a, b in zip(se, se[1:])})
+    typed = pl.all_typed_ks() if labelled else {}   # task id -> the k of the messages whose turn the person started
     codes = pl.reason_codes(pl.question_prompt("intervention_reasons"))
     leaf = lambda c: c if c in codes else "other"   # noqa: E731  only codes from the judge's own list leave the machine
     why = {x["task_id"]: {str(y.get("k")): y for y in x["value"] if isinstance(y, dict)}
@@ -478,13 +509,14 @@ def build(cc, pl, I, run_id, rows):
                     r["episode_ids"][int(k) - 1] if k.isdigit() and 0 < int(k) <= len(r["episode_ids"]) else None
             e = turn_of.get(msg) or {}
             t["interventions"].append(dict(
-                task_id=tid, k=k, turn=I.unit(msg) if r and r["kind"] == "session" else None, ts=e.get("ts"),
+                task_id=tid, source=src_task.get(tid), k=k, turn=I.unit(msg) if r and r["kind"] == "session" else None, ts=e.get("ts"),
                 prompt_chars=len(e.get("prompt") or "") if e else None, label=it.get("label"),
-                runner_up=it.get("runner_up"), answers_agent=it.get("answers_agent"), **reason_fields(why.get(tid, {}).get(k), leaf)))
+                runner_up=it.get("runner_up"), answers_agent=it.get("answers_agent"), typed=k in typed.get(tid, ()), **reason_fields(why.get(tid, {}).get(k), leaf)))
 
     for rec in pl.jl(pl.OUTPUTS):
         for o in rec["outputs"]:
-            t["outputs"].append(dict(output_id=o["id"], week=rec["week"], carried=o.get("carried"), task_ids=o["task_ids"]))
+            t["outputs"].append(dict(output_id=o["id"], week=rec["week"], carried=o.get("carried"), task_ids=o["task_ids"],
+                                       sources=sources(o["task_ids"])))
 
     info = {x["session"]: x for x in pl.jl(pl.SESSION_INFO)}
     client = {x["session"]: x for x in pl.jl(os.path.join(pl.W, "sessions.jsonl"))}
@@ -507,7 +539,7 @@ def build(cc, pl, I, run_id, rows):
             n = len(x.get("tasks") or x.get("verdicts") or x.get("outputs") or [])
             t["judge_calls"].append(dict(
                 step=step, question=x.get("question"), task_id=x.get("task_id") or (x.get("key") if step == "lasting2" else None),
-                n=n or None, value=x.get("value") if step == "questions" and is_num(x.get("value")) else None, model=model_name(x["model"]) if x.get("model") else None,
+                n=n or None, sources=sources(x=x), value=x.get("value") if step == "questions" and is_num(x.get("value")) else None, model=model_name(x["model"]) if x.get("model") else None,
                 effort=closed(EFFORTS)(x["effort"]) if x.get("effort") else None, cost_usd=x.get("cost"), chars=x.get("chars"),
                 cache_read=x.get("cache_read"), cache_write=x.get("cache_write"),
                 tokens={k: v for k, v in tok.items() if is_num(v)} or None,
@@ -517,7 +549,7 @@ def build(cc, pl, I, run_id, rows):
         tok = x.get("tokens") if isinstance(x.get("tokens"), dict) else {}
         t["judge_calls"].append(dict(
             step=steps.get(x.get("step")), question=x.get("question") if x.get("question") in QUESTIONS_SHARED else None,
-            value=None, task_id=None, n=None, model=model_name(x["model"]) if x.get("model") else None,
+            value=None, task_id=None, n=None, sources=None, model=model_name(x["model"]) if x.get("model") else None,
             effort=closed(EFFORTS)(x["effort"]) if x.get("effort") else None, cost_usd=x.get("cost"), chars=x.get("chars"),
             cache_read=x.get("cache_read"), cache_write=x.get("cache_write"), tokens={k: v for k, v in tok.items() if is_num(v)} or None,
             reason=None, superseded=True))
@@ -530,9 +562,10 @@ def build(cc, pl, I, run_id, rows):
     for name in t:   # every row says which export it is from
         t[name] = [dict(run_id=run_id, **row) for row in t[name]]
     manifest = dict(
-        share_schema=4, tables={name: len(v) for name, v in t.items()},
+        share_schema=7, tables={name: len(v) for name, v in t.items()},
         utc_offset_minutes=-(time.altzone if time.localtime().tm_isdst > 0 else time.timezone) // 60,
         platform=closed(PLATFORMS)(sys.platform), python=".".join(map(str, sys.version_info[:3])), extracted_at=meta.get("extracted_at"),
+        skill_commit=skill_commit(cc.HERE),
         code_sha256={f: sha(os.path.join(cc.HERE, f)) for f in ("ccusage.py", "pipeline.py", "skill_run.py", "share_bundle.py",
                                                                  "codex_adapter.py", "taxonomy_onet_ext.md")
                      if os.path.exists(os.path.join(cc.HERE, f))},
@@ -558,6 +591,33 @@ def build(cc, pl, I, run_id, rows):
 
 def sha(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]
+
+
+def skill_commit(here):
+    """The commit of the skill that ran, 12 characters, or 'unknown': which version of the code made this export.
+    For an installed plugin, the commit Claude Code recorded when it installed or last updated it; for a git checkout
+    of the code (a developer's copy, or a clone used with Codex), the commit checked out. A folder inside some other
+    repository is not a checkout of the skill, so git is asked only when the folder is the repository's top."""
+    here = os.path.realpath(here)
+    try:
+        base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        installed = json.load(open(os.path.join(base, "plugins", "installed_plugins.json"))).get("plugins") or {}
+        for entries in installed.values():
+            for e in entries if isinstance(entries, list) else [entries]:
+                c = str(e.get("gitCommitSha") or "")
+                if os.path.realpath(e.get("installPath") or "") == here and re.fullmatch(r"[0-9a-f]{12,40}", c):
+                    return c[:12]
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        git = lambda *a: subprocess.run(["git", "-C", here, *a], capture_output=True, text=True, timeout=10).stdout.strip()   # noqa: E731
+        if os.path.realpath(git("rev-parse", "--show-toplevel") or "/nonexistent") == here:
+            c = git("rev-parse", "HEAD")
+            if re.fullmatch(r"[0-9a-f]{40}", c):
+                return c[:12]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
 
 
 def problems(tables, manifest):

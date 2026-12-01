@@ -32,7 +32,7 @@ def load_config(path=os.path.join(HERE, "study_config.json")):
     """study_config.json holds everything that must be identical across respondents. Unknown keys are errors."""
     cfg = json.load(open(path))
     allowed = {"study_id": None, "window": {"days", "until"},
-               "judge": {"model", "effort", "episodes_per_call", "parallel_calls", "attempts_per_call", "max_attempts_total",
+               "judge": {"model", "openai_model", "effort", "episodes_per_call", "parallel_calls", "attempts_per_call", "max_attempts_total",
                          "timeout_seconds", "human_time_models"},
                "timing": {"idle_gap_minutes", "hours_per_workday"},
                "validation": {"n_tasks", "min_prompts_per_task", "seed"}, "prices_usd_per_mtok": None}

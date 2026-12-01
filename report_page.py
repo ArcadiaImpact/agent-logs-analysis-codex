@@ -16,7 +16,6 @@ MIN_N = 5            # a percentage is printed only for this many tasks; below i
 MIN_TYPE = 3         # a task type needs this many tasks to get a dot on the attention map
 MIN_MAP = 4          # and the map is drawn only with this many dots
 RANK_TOP = 10   # task types listed in "Task types ranked by your time" before the button that shows the rest
-TOP_TYPES = 5        # task types numbered on the map
 WORKDAY_H = 8
 SIZE_BINS = (("under 15 min", 0, 0.25), ("15 to 60 min", 0.25, 1), ("1 to 4 hours", 1, 4), ("over 4 hours", 4, 1e9))
 BUCKETS = ("Decide", "Design", "Build", "Run", "Analyze", "Communicate")
@@ -24,6 +23,10 @@ LABELS = (("correct", "said the work was wrong"), ("redirect", "changed what you
           ("verify", "asked about the work"), ("status", "asked about progress"), ("approve", "gave a go-ahead"),
           ("other", "thanks, commands, settings"))   # the label and, in a few words, what such a message does
 INTERVENTIONS = ("correct", "redirect", "specify", "verify")   # the follow-ups counted as interventions in "By kind of work"
+UNCLASSIFIED = "Unclassified tasks"   # how every table names tasks the taxonomy has no task type for; their row is always the last one
+FRICTION_TOP = 5   # task types listed under each friction count
+MISTAKE_TOP = 5   # task types listed in "Where your agents make mistakes"
+GATES = ("mistake", "changed_mind", "other")   # the intervention reasons judge's first choice (judges/questions/intervention_reasons.md)
 STARTERS = (("you", "You"), ("agent", "Your agents"), ("subagent", "Their sub-agents"), ("script", "A script or schedule"))
 
 
@@ -157,7 +160,7 @@ def attention(ses):
                         tasks=[dict(title=r.get("title") or r["task_id"], start=r["start"][:10], human_min=r["human_active_min"],
                                     agent_min=r["agent_min"], share=r["human_active_min"] / total)
                                for r in sorted(rs, key=lambda r: -r["human_active_min"])]))
-    return sorted(out, key=lambda t: -t["human_min"])
+    return sorted(out, key=lambda t: (t["name"] == "No matching task", -t["human_min"]))   # unclassified tasks last, whatever their time
 
 
 def merged(ivs):
@@ -250,6 +253,87 @@ def with_subagents(ses):
                 tasks=sum(1 for r in ses if r.get("subagents")))
 
 
+def why(ses, reasons):
+    """Why the person stepped in, from the intervention reasons judge (skill_run.intervention_reasons): the messages it
+    classified in these tasks, counted by gate and, for agent mistakes, by task type of the taxonomy. Each message
+    counts once; a mistake is named by its main leaf. None when the run has no such answers (a run from before the
+    judge existed)."""
+    if not reasons:
+        return None
+    ids = {r["task_id"] for r in ses}
+    msgs = [m for m in reasons["messages"] if m["task_id"] in ids and m["gate"] in GATES]
+
+    def row(ms, **more):
+        c = collections.Counter(m["label"] for m in ms)
+        return dict(n=len(ms), tasks=len({m["task_id"] for m in ms}), labels={k: c.get(k, 0) for k in INTERVENTIONS}, **more)
+    # a task's messages with their reasons, for an organiser's own copy (page(titles=True))
+    leaf = {c: (branch, name) for branch, leaves in reasons["tree"] for c, name in leaves}
+    by_task = collections.defaultdict(list)
+    for m in msgs:
+        by_task[m["task_id"]].append(m)
+    order = lambda m: (m["k"] == "next", int(m["k"]) if m["k"].isdigit() else 0)   # noqa: E731  the task's messages in turn order
+
+    def task(r):
+        ms = by_task[r["task_id"]]
+        return row(ms, gates={g: sum(m["gate"] == g for m in ms) for g in GATES}, title=r.get("title") or r["task_id"], start=r["start"][:10], messages=[
+            dict(k=m["k"], label=m["label"], gate=m["gate"], code=m["primary"] if m["gate"] == "mistake" else None,
+                 branch=leaf.get(m["primary"], (None, None))[0] if m["gate"] == "mistake" else None,
+                 name=leaf.get(m["primary"], (None, None))[1] if m["gate"] == "mistake" else None,
+                 also=[(c, leaf[c][1]) for c in m.get("secondary") or [] if c in leaf] if m["gate"] == "mistake" else [])
+            for m in sorted(ms, key=order)])
+    # the task types where the person most often stepped in because of an agent mistake, most mistakes first
+    wrong = collections.defaultdict(list)
+    for m in msgs:
+        if m["gate"] == "mistake":
+            wrong[m["task_id"]].append(m)
+    of_type = collections.defaultdict(list)
+    for r in ses:
+        of_type[(r.get("subtask") or "0", r.get("subtask_name") or "No matching task", r["bucket"])].append(r)
+    types = []
+    for (code, name, bucket), ts in of_type.items():
+        hit = [r for r in ts if r["task_id"] in wrong]
+        ms = [m for r in hit for m in wrong[r["task_id"]]]
+        if ms:
+            c = collections.Counter(m["primary"] for m in ms)
+            types.append(dict(row(ms), code=code, name=name, bucket=bucket, of=len(ts),
+                              leaves=[dict(code=k, name=leaf.get(k, (None, k))[1], n=n) for k, n in sorted(c.items(), key=lambda kv: -kv[1])],
+                              items=sorted((task(r) for r in hit), key=lambda t: (-t["gates"]["mistake"], t["start"]))))
+    types.sort(key=lambda t: (-t["n"], -t["tasks"], t["code"]))
+    return dict(row(msgs), gates={g: sum(m["gate"] == g for m in msgs) for g in GATES},
+                mistake_tasks=len(wrong), mistake_types=types)
+
+
+def turn_friction(e):
+    """One turn's friction counts that come from its log detail (ccusage.py): permission prompts the person answered,
+    tool calls a rule blocked, compactions, replies a model safety filter stopped."""
+    d = e.get("detail") or {}
+    perm, safety = d.get("permission") or {}, d.get("safety") or {}
+    return dict(asked=sum(v for k, v in perm.items() if k.split(":")[1:2] and k.split(":")[1].startswith("user")),
+                denied=sum(v for k, v in perm.items() if k.startswith("reject:config")),
+                compactions=d.get("compactions") or 0, model_stops=safety.get("model_stop", 0) + safety.get("model_hard", 0))
+
+
+def friction(ses, eps):
+    """The friction counts, and for each the task types of the taxonomy where it happens most (most first, every type
+    with at least one). Counts from the log detail are None when the logs were read without it."""
+    has_detail = any(e.get("detail") for e in eps)
+    kind = {eid: (r.get("subtask") or "0", r.get("subtask_name") or "No matching task") for r in ses for eid in r["episode_ids"]}
+    total, by = collections.Counter(), collections.defaultdict(collections.Counter)
+    for r in ses:
+        for k in ("interrupts", "tool_errors"):
+            total[k] += r[k]
+            by[k][(r.get("subtask") or "0", r.get("subtask_name") or "No matching task")] += r[k]
+    for e in eps:
+        for k, n in turn_friction(e).items():
+            total[k] += n
+            if e["id"] in kind:
+                by[k][kind[e["id"]]] += n
+    keys = ("interrupts", "tool_errors", "asked", "denied", "compactions", "model_stops")
+    out = {k: total[k] if has_detail or k in ("interrupts", "tool_errors") else None for k in keys}
+    out["types"] = {k: [dict(code=c, name=nm, n=n) for (c, nm), n in sorted(by[k].items(), key=lambda kv: (-kv[1], kv[0])) if n] for k in keys if out[k]}
+    return out
+
+
 def runtime_hours(eps):
     """Agent runtime for the workdays figure, as OpenAI counts it: the time between consecutive log records with gaps
     over 30 minutes left out, summed over main agents and sub-agents, for interactive use only (turns a script or a
@@ -261,10 +345,11 @@ def runtime_hours(eps):
     return sum(one(e) for e in eps if e.get("initiator", "person") not in ("script", "schedule"))
 
 
-def facts(rows, eps, agents, human_min, judge_cost=None, window_days=None):
+def facts(rows, eps, agents, human_min, judge_cost=None, window_days=None, reasons=None):
     """Everything the report prints. rows: skill_run.joined(); eps, agents: the turns and sub-agent runs of the work
     folder; human_min: pipeline.human_minutes_all(eps). Task counts and rates use session tasks unless a line says
-    otherwise: a sub-agent's time and cost are already inside the task that launched it."""
+    otherwise: a sub-agent's time and cost are already inside the task that launched it. reasons: the intervention
+    reasons judge's answers (skill_run.intervention_reasons); without them the page leaves the reasons table out."""
     ses = [r for r in rows if r["kind"] == "session"]
     agent_h = sum(r["agent_min"] for r in ses) / 60
     human_h = sum(r["human_active_min"] for r in ses) / 60
@@ -306,11 +391,6 @@ def facts(rows, eps, agents, human_min, judge_cost=None, window_days=None):
     by_model = collections.Counter()
     for r in ses:
         by_model[r.get("model") or "unknown"] += r["cost_usd"]
-    perm, safety = collections.Counter(), collections.Counter()
-    for e in eps:
-        perm.update((e.get("detail") or {}).get("permission") or {})
-        safety.update((e.get("detail") or {}).get("safety") or {})
-    has_detail = any(e.get("detail") for e in eps)
     labels = {k: sum(r.get(f"n_{k}") or 0 for r in ses) for k, _ in LABELS}
     main_h, sub_h = sum(e["main_h"] for e in eps), sum(e["sub_h"] for e in eps)
     turn_cost = sum(e["cost"] for e in eps)
@@ -338,17 +418,14 @@ def facts(rows, eps, agents, human_min, judge_cost=None, window_days=None):
                       interventions=r.get("interventions"), completion=r.get("completion"))
                  for r in sorted(with_est, key=lambda r: -human_hours(r))[:5]],
         labels=labels, labelled=sum(labels.values()),
+        why=why(ses, reasons),
         corrections_per_agent_hour=(labels["correct"] + labels["redirect"]) / agent_h if agent_h else None,
         cost=cost, cost_per_done=cost / sum(done(r) for r in ses) if any(done(r) for r in ses) else None,
         cost_per_est_hour=sum(r["cost_usd"] for r in with_est) / sum(est) if est else None,
         top_share=sum(top) / cost if cost else None, top_n=len(top),
         out_tok_median=statistics.median([r["output_tokens"] for r in ses]) if ses else None, out_tok=sum(r["output_tokens"] for r in ses),
         by_model=by_model.most_common(),
-        friction=dict(interrupts=sum(r["interrupts"] for r in ses), tool_errors=sum(r["tool_errors"] for r in ses),
-                      asked=sum(v for k, v in perm.items() if k.split(":")[1:2] and k.split(":")[1].startswith("user")) if has_detail else None,
-                      denied=sum(v for k, v in perm.items() if k.startswith("reject:config")) if has_detail else None,
-                      compactions=sum((e.get("detail") or {}).get("compactions") or 0 for e in eps) if has_detail else None,
-                      model_stops=safety.get("model_stop", 0) + safety.get("model_hard", 0) if has_detail else None),
+        friction=friction(ses, eps),
         judge_cost=judge_cost)
 
 
@@ -431,7 +508,7 @@ def ticks(top, step):
 # ---------------------------------------------------------------- the page: styles and script
 
 # Layout: one centred column; headline tiles, then sections of one chart or table each. One look on purpose: a cream
-# page with neutral surfaces in light and dark settings alike (Angel, 2026-11-25: no green backgrounds). Colour is kept
+# page with neutral surfaces in light and dark settings alike (the organiser, 2026-11-25: no green backgrounds). Colour is kept
 # for the chart marks, which use the Arcadia categorical set.
 CSS = """
 :root{--bg:#FAFAF9;--ink:#24332C;--muted:#5A605C;--tile:#F1F0EC;--row:#F3F2EE;--rule:rgba(36,51,44,.16);--soft:#97BEA0;
@@ -473,7 +550,7 @@ svg .cap{fill:var(--muted);font-weight:600}
 svg .grid{stroke:var(--rule);stroke-width:1}
 svg .axis{stroke:var(--ink);stroke-width:1}
 svg .split{stroke:var(--muted);stroke-width:1;stroke-dasharray:4 4}
-svg .dot{fill:var(--ink);stroke:var(--bg);stroke-width:2}
+svg .dot{fill:var(--ink);fill-opacity:.55}
 svg [data-tip]:hover{opacity:.75}
 .legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0;padding:0;list-style:none;font-size:13px}
 .legend em{font-style:normal;color:var(--muted)}
@@ -525,7 +602,12 @@ tr.l0 td:first-child{font-weight:600}
 .counts dt{font-size:22px;font-weight:700}
 .counts dd{margin:0;color:var(--muted);font-size:13px}
 details summary{cursor:pointer;color:var(--muted);font-size:13px}
-ol.key{margin:0;padding-left:20px;font-size:13px}
+.counts details{margin-top:2px}
+.counts details ul{margin:4px 0 0;padding-left:18px}
+td details{margin-top:4px}
+td details ul{margin:4px 0 2px;font-size:13px;color:var(--muted)}
+td details li em{font-style:normal;margin-left:6px}
+
 .plainlist{margin:0;padding-left:20px;max-width:80ch}
 table.prose{margin:6px 0 8px}
 .prose th,.prose td{text-align:left;white-space:normal;vertical-align:top}
@@ -590,7 +672,7 @@ def tiles(items, cls="tiles"):
 
 def touch_svg(pts, split_y):
     """One dot per task type: how often it is handed over, and how much of the person's time each agent hour of it
-    takes. The most frequent types carry a number; every dot names itself on hover."""
+    takes. Every dot names itself on hover; the table below it lists every type with both values."""
     W, H, L, T, B = 400, 310, 56, 22, 44
     pw, ph = W - L - 8, H - T - B
     xs = [p["n"] for p in pts]
@@ -613,15 +695,11 @@ def touch_svg(pts, split_y):
     q = COPY["touch_quadrants"]
     for s, cx, cy, anchor in ((q[0], L + 5, T + 12, "start"), (q[1], L + pw - 5, T + 12, "end"),
                               (q[2], L + 5, T + ph - 7, "start"), (q[3], L + pw - 5, T + ph - 7, "end")):
-        x0, x1 = (cx, cx + 6.2 * len(s)) if anchor == "start" else (cx - 6.2 * len(s), cx)
-        if all(not (x0 - 6 < dx < x1 + 6 and cy - 14 < dy < cy + 8) for dx, dy in dots):   # a dot sits there: no caption
-            out.append(f'<text class="cap" x="{cx}" y="{cy}" text-anchor="{anchor}">{s}</text>')
+        out.append(f'<text class="cap" x="{cx}" y="{cy}" text-anchor="{anchor}">{s}</text>')   # under the dots, which are see-through
     out.append(f'<line class="axis" x1="{L}" x2="{L + pw}" y1="{T + ph}" y2="{T + ph}"/><line class="axis" x1="{L}" x2="{L}" y1="{T}" y2="{T + ph}"/>')
-    for n, ((cx, cy), p) in enumerate(zip(dots, pts), 1):
-        tip = E(f"{p['name']}: {p['n']} tasks, {p['touch']:.0f} mins of your active time per agent hour")
+    for (cx, cy), p in zip(dots, pts):
+        tip = E(f"{p['name']}: {p['n']} tasks, {p['touch']:.0f} mins of your active time per agent active hour")
         out.append(f'<circle class="dot" data-tip="{tip}" cx="{cx:.1f}" cy="{cy:.1f}" r="5"/>')
-    for n, (cx, cy) in enumerate(dots[:TOP_TYPES], 1):       # numbers on top of every dot
-        out.append(f'<text x="{cx + 7:.1f}" y="{cy - 5:.1f}" style="font-weight:700;paint-order:stroke;stroke:var(--bg);stroke-width:3px">{n}</text>')
     out.append(f'<text x="{L + pw / 2}" y="{H - 6}" text-anchor="middle">{E(COPY["touch_axes"][0])}</text>'
                f'<text transform="translate(13 {T + ph / 2}) rotate(-90)" text-anchor="middle">{E(COPY["touch_axes"][1])}</text></svg>')
     return "".join(out)
@@ -644,27 +722,25 @@ def mix(labels):
 
 def kinds_table(f, titles=False, check=False):
     """Kind of work, opening into the taxonomy's sub-categories, each opening into its task types (1 -> 1.4 -> 1.4.1).
-    Single tasks and their titles are not listed (Angel, 2026-11-26). For an organiser's own copy, never the default:
+    Single tasks and their titles are not listed (the organiser, 2026-11-26). For an organiser's own copy, never the default:
     titles=True lets a task type open into its tasks by title; check=True adds the two sides of the uplift ratio."""
-    verdict = {"yes": "completed", "no": "not completed", "unclear": "unclear"}
-    rate = lambda k, n: f"{100 * k / n:.0f}%" if n else "n/a"   # noqa: E731  always a percentage here: the Tasks column gives the count
-
+    # no Completed column (removed 2026-12-01): the section's opening sentence gives how many tasks were completed
     def cells(g):
         n, bar = mix(g["labels"])
-        per_h = f". {n / g['agent_hours']:.1f} per hour of agent working time" if g["agent_hours"] else ""
+        per_h = f". {n / g['agent_hours']:.1f} per hour of agent active time" if g["agent_hours"] else ""
         chk = f"<td>{hrs(g.get('uplift_est'))}</td><td>{hrs(g.get('uplift_mine'))}</td>" if check else ""   # the ratio's two sides
-        return (f"<td>{g['n']:,}</td><td>{hrs(g['agent_hours'])}</td><td>{rate(g['done'], g['judged'])}</td><td>{times(g.get('uplift'))}</td>{chk}<td data-tip='{n:,} interventions over {g['n']:,} tasks{per_h}'>{n / max(g['n'], 1):.1f}</td><td>{bar}</td>")
+        return (f"<td>{g['n']:,}</td><td>{hrs(g['agent_hours'])}</td><td>{times(g.get('uplift'))}</td>{chk}<td data-tip='{n:,} interventions over {g['n']:,} tasks{per_h}'>{n / max(g['n'], 1):.1f}</td><td>{bar}</td>")
     rows = []
     for i, b in enumerate(f["buckets"]):
-        name = "No matching work type" if b["name"] == "None" else b["name"]
+        name = UNCLASSIFIED if b["name"] == "None" else b["name"]
         gloss = COPY["stages"].get(b["name"])
         rows.append(f'<tr class="l0 tog" id="k{i}" aria-expanded="false"><td><button type="button" aria-label="Show the task types in {E(name)}">&#9656;</button>{E(name)}'
                     + (f' <em>{E(gloss)}</em>' if gloss else "") + f"</td>{cells(b)}</tr>")
         for j, sc in enumerate(b["subcats"]):
-            label = (sc["code"] + " " if sc["code"] != "0" else "") + (sc["name"] or ("No matching work type" if sc["code"] == "0" else ""))
+            label = (sc["code"] + " " if sc["code"] != "0" else "") + (sc["name"] or (UNCLASSIFIED if sc["code"] == "0" else ""))
             rows.append(f'<tr class="l1 tog" id="k{i}s{j}" data-parent="k{i}" aria-expanded="false" hidden><td><button type="button" aria-label="Show the task types in {E(label)}">&#9656;</button>{E(label)}</td>{cells(sc)}</tr>')
             for m, t in enumerate(sc["types"]):
-                label = (t["code"] + " " if t["code"] != "0" else "") + t["name"]
+                label = UNCLASSIFIED if t["code"] == "0" else t["code"] + " " + t["name"]
                 if not titles:
                     rows.append(f'<tr class="l2" data-parent="k{i}s{j}" hidden><td>{E(label)}</td>{cells(t)}</tr>')
                     continue
@@ -672,31 +748,28 @@ def kinds_table(f, titles=False, check=False):
                 for x in t["tasks"]:
                     n, bar = mix(x["labels"])
                     rows.append(f'<tr class="l3" data-parent="k{i}s{j}t{m}" hidden><td>{E(x["title"])}</td><td>{day(x["start"])}</td><td>{hrs(x["agent_min"] / 60)}</td>'
-                                f'<td>{verdict.get(x["completion"], "not judged")}</td>'
                                 + (f'<td>{times(x["est"] / (x["human_min"] / 60)) if x["est"] and x["human_min"] else ""}</td>'
                                    f'<td>{hrs(x["est"])}</td><td>{hrs(x["human_min"] / 60)}</td>' if check else "<td></td>")
                                 + f'<td>{n}</td><td>{bar}</td></tr>')
     total = dict(f["all"], agent_hours=f["agent_hours"], cost=f["cost"], est_median=f["est_median"], labels=f["labels"], uplift=f["uplift_done"]["ratio"],
                  uplift_est=f["uplift_done"]["est_hours"], uplift_mine=f["uplift_done"]["human_hours"])
     rows.append(f'<tr class="total"><td>All tasks</td>{cells(total)}</tr>')
-    legend = '<ul class="legend">' + "".join(f'<li><i style="background:var(--c-{k})"></i>{k.capitalize()} <em>{E(what)}</em></li>'
-                                              for k, what in LABELS if k in INTERVENTIONS) + "</ul>"
     cols = list(zip(COPY["kinds_cols"], COPY["kinds_help"]))
     if check:   # the organiser's own copy also shows the two sides of the uplift ratio, to check it
-        cols[5:5] = list(zip(COPY["kinds_check_cols"], COPY["kinds_check_help"]))
-    return (legend + f'<div class="scroll"><table{" class=\"wraphead\"" if check else ""}><thead><tr>' + heads(cols)
+        cols[4:4] = list(zip(COPY["kinds_check_cols"], COPY["kinds_check_help"]))
+    return (legend(INTERVENTIONS) + f'<div class="scroll"><table{" class=\"wraphead\"" if check else ""}><thead><tr>' + heads(cols)
             + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>")
 
 
 def rank_table(f):
     """Task types by the person's time on them, largest first: the top RANK_TOP, the rest shown by a button under the
-    table. Single tasks and their titles are not listed (Angel, 2026-11-26)."""
+    table. Single tasks and their titles are not listed (the organiser, 2026-11-26)."""
     top = max([t["share"] for t in f["attention"]] + [1e-9])
     bar = lambda x: f'<span class="hb"><i style="width:{100 * x / top:.0f}%"></i></span><span class="pc">{100 * x:.0f}%</span>'   # noqa: E731
     per = lambda mine, agent_h: f"{mine / agent_h:.0f}" if agent_h else "n/a"   # noqa: E731
     rows = []
     for i, t in enumerate(f["attention"]):
-        name = "No matching work type" if t["name"] == "No matching task" else t["name"]
+        name = UNCLASSIFIED if t["name"] == "No matching task" else t["name"]
         rows.append(f'<tr{" class=\"more\" hidden" if i >= RANK_TOP else ""}><td>{E(name)}</td>'
                     f'<td>{E("" if t["bucket"] == "None" else t["bucket"])}</td><td>{t["n"]:,}</td><td>{hrs(t["human_min"] / 60)}</td><td class="share">{bar(t["share"])}</td>'
                     + (f'<td>{per(t["human_min"], t["agent_hours"])}</td></tr>' if t["n"] >= MIN_TYPE else
@@ -715,27 +788,84 @@ def cost_table(f):
                 f"<td>{toks(g['out_tok'])}</td><td>{toks(g['out_tok'] / n)}</td>")
     rows = []
     for i, b in enumerate(f["buckets"]):
-        name = "No matching work type" if b["name"] == "None" else b["name"]
+        name = UNCLASSIFIED if b["name"] == "None" else b["name"]
         rows.append(f'<tr class="l0 tog" id="c{i}" aria-expanded="false"><td><button type="button" aria-label="Show the task types in {E(name)}">&#9656;</button>{E(name)}</td>{cells(b)}</tr>')
-        rows += [f'<tr class="l1" data-parent="c{i}" hidden><td>{E(t["name"])}</td>{cells(t)}</tr>' for t in sorted(b["types"], key=lambda t: -t["cost"])]
+        rows += [f'<tr class="l1" data-parent="c{i}" hidden><td>{E(UNCLASSIFIED if t["code"] == "0" else t["name"])}</td>{cells(t)}</tr>' for t in sorted(b["types"], key=lambda t: (t["code"] == "0", -t["cost"]))]
     rows.append(f'<tr class="total"><td>All tasks</td>{cells(dict(n=f["tasks"], cost=f["cost"], out_tok=f["out_tok"]))}</tr>')
     return ('<div class="scroll"><table><thead><tr>' + heads(zip(COPY["cost_cols"], COPY["cost_help"])) + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>")
 
 
-def subagent_table(f):
-    """Completion for tasks with and without sub-agents, by kind of work."""
-    rate = lambda o, k: f"{100 * o[k] / o['judged']:.0f}%" if o["judged"] else "n/a"   # noqa: E731
-    C = COPY["sub_words"]
+def legend(kinds):
+    return '<ul class="legend">' + "".join(f'<li><i style="background:var(--c-{k})"></i>{k.capitalize()} <em>{E(what)}</em></li>'
+                                           for k, what in LABELS if k in kinds) + "</ul>"
 
-    def row(x, cls=""):
-        gap = x["gap"]
-        word = C[0] if gap is None else C[1].format(n=f"{100 * gap:+.0f}") if abs(gap) >= 0.005 else C[2]
-        name = "No matching work type" if x["name"] == "None" else x["name"]
-        return (f'<tr{cls}><td>{E(name)}</td><td>{x["used"]["n"]:,}</td><td>{rate(x["used"], "done")}</td><td>{rate(x["used"], "zero")}</td>'
-                f'<td>{x["not_used"]["n"]:,}</td><td>{rate(x["not_used"], "done")}</td><td>{rate(x["not_used"], "zero")}</td><td>{E(word)}</td></tr>')
-    w = f["with_subagents"]
-    return ('<div class="scroll"><table class="wraphead"><thead><tr>' + heads(zip(COPY["sub_cols"], COPY["sub_help"])) + "</tr></thead><tbody>"
-            + "".join(row(x) for x in w["kinds"]) + row(w["all"], ' class="total"') + "</tbody></table></div>")
+
+def yours(name):
+    """A branch or leaf name of the judge's list, said to the reader: 'the person' is you."""
+    name = name.replace("the person's", "your").replace("the person", "you")
+    return name[0].upper() + name[1:]
+
+
+def _or(xs):
+    return xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " or " + xs[-1]
+
+
+def mistake_phrase(x):
+    """A specific mistake as words that follow "the agent": 'left out the method behind a result'."""
+    return COPY["mistake_words"].get(x["code"]) or COPY["mistake_other"].format(name=yours(x["name"]).lower())
+
+
+def most_common(leaves):
+    """The mistakes named most often in a task type, with every tie kept: the most frequent one(s) and, when one
+    mistake leads alone, the runner-up (or the two tied for it)."""
+    counts = sorted({x["n"] for x in leaves}, reverse=True)
+    first = [x for x in leaves if x["n"] == counts[0]]
+    second = [x for x in leaves if len(counts) > 1 and x["n"] == counts[1]]
+    return first, (second if len(first) == 1 and len(second) <= 2 else [])
+
+
+def went_wrong(leaves):
+    """What went wrong in a task type, as one sentence with the number of interventions for each mistake."""
+    first, second = most_common(leaves)
+    if len(first) > 3:   # many mistakes tied: say so, the full list is one click away
+        return COPY["went_many"].format(k=len(first), each="once" if first[0]["n"] == 1 else f"{first[0]['n']} times")
+    return COPY["went"].format(what=_or([f"{mistake_phrase(x)} ({x['n']})" for x in first + second]))
+
+
+def type_label(t):
+    """A task type in a few plain words ('Answering technical questions'); the taxonomy's own name when it has none."""
+    return COPY["type_short"].get(t["code"]) or (UNCLASSIFIED if t["code"] == "0" else t["name"])
+
+
+def n_iv(n):
+    return f"{n:,} intervention" + ("" if n == 1 else "s")
+
+
+def step_in_table(f, titles=False):
+    """Up to MISTAKE_TOP task types, by the number of interventions the judge put down to an agent mistake: the tasks
+    affected out of all tasks of the type, and what went wrong in a sentence. A row's last cell opens into every
+    mistake named there with its count. No taxonomy codes, task titles or message text. An organiser's own copy
+    (titles=True) adds the codes and, under each type, its affected tasks by title with their messages."""
+    C, rows = COPY, []
+    for t in sorted(f["why"]["mistake_types"][:MISTAKE_TOP], key=lambda t: t["code"] == "0"):   # unclassified tasks last
+        every = "".join(f'<li>{E((x["code"] + " ") if titles else "")}{E(yours(x["name"]))}: {x["n"]:,}</li>' for x in t["leaves"])
+        mine = ""
+        if titles:
+            for x in t["items"]:
+                msgs = []
+                for m in x["messages"]:
+                    which = C["why_msg_next"] if m["k"] == "next" else C["why_msg"].format(k=m["k"])
+                    reason = C["why_gates"][m["gate"]]
+                    if m["gate"] == "mistake" and m["name"]:
+                        reason += f': {m["code"]} {yours(m["name"])}' + (" (" + C["why_also"] + " " + ", ".join(f"{c} {yours(nm)}" for c, nm in m["also"]) + ")" if m["also"] else "")
+                    msgs.append(f'<li>{E(which)}, {E(m["label"] or "")}: {E(reason)}</li>')
+                mine += f'<li><b>{E(x["title"])}</b> <em>{day(x["start"])}</em><ul>{"".join(msgs)}</ul></li>'
+            mine = f'<ul class="plainlist">{mine}</ul>'
+        see = C["step_see_one"] if t["n"] == 1 else C["step_see"].format(n=f"{t['n']:,}")
+        rows.append(f'<tr><td>{E(type_label(t))}</td><td style="white-space:nowrap">{t["tasks"]:,} of {t["of"]:,}</td>'
+                    f'<td>{E(went_wrong(t["leaves"]))}<details><summary>{E(see)}</summary><ul class="plainlist">{every}</ul>{mine}</details></td></tr>')
+    return ('<div class="scroll"><table class="prose"><thead><tr>' + heads(zip(C["step_cols"], C["step_help"])) + "</tr></thead><tbody>"
+            + "".join(rows) + "</tbody></table></div>")
 
 
 def bars(items):
@@ -757,12 +887,12 @@ COPY = dict(
     read_h="How to read this page",
     read=[("Task", "One or more consecutive turns that serve the same request or involve one type of work."),
           ("Agent active time", "Time agents spent working, excluding waiting on jobs or waiting for humans. Agents that run in parallel are summed up."),
-          ("Agent runtime", "Wallclock time from start to the end of each agent turn, including waits. Following OpenAI’s definition, we exclude pauses longer than 30 minutes and runs started by a script or schedule."),
+          ("Agent runtime", "Used only for agent workdays, to compare with OpenAI, and measured their way, which differs from agent active time used everywhere else on this page: it is the wallclock time from start to end of each agent turn, including waits on jobs and on you, leaving out pauses longer than 30 minutes; and it leaves out turns started by a script or schedule, which the rest of this page counts."),
           ("Human active time", "A proxy for human attention based on the interval between agent’s last message and user’s next message, capped at 15 minutes."),
-          ("Completed", "An LLM judge marks a task complete if the logs show that the result was approved by the user, kept in an artefact, used in another task, pushed to a code repository, turned into a figure / write-up."),
-          ("Intervention", "An LLM judge classifies follow-ups whether they correct the work, add a requirement, or verify the work. Progress checks, go-aheads and thanks are not counted as interventions."),
-          ("Time horizon", "The task length at which agents complete a task without intervention 50% of the time. Task length is human-equivalent time, judged by LLMs."),
-          ("Estimated labour uplift", "Human-equivalent time divided by your active time, for the same tasks.")],
+          ("Estimated labour uplift", "Human-equivalent time divided by your active time, for the same tasks."),
+          ("Completed", "An LLM judge reads the task’s own logs and marks it complete if its goal was reached: what was asked for ran, passed or was produced, a question was answered correctly, or you accepted the result or moved on to use it. A task whose work was finished in a later task also counts."),
+          ("Intervention", "A follow-up message from you that an LLM judge classifies as correcting the work, redirecting it, adding a requirement, or verifying the work. Progress checks, go-aheads and thanks are not counted, and neither are messages from a script, a schedule or another agent."),
+          ("Time horizon", "The task length at which agents complete a task without intervention 50% of the time. Task length is human-equivalent time, estimated by an LLM judge.")],
     ctx_tiles=[("tasks logged this month", "{no_type_note}"),
                ("time you spent this month with coding agents", "Estimated from the timing of your messages"),
                ("active time of all your agents working", "All main agents and their sub-agents")],
@@ -777,35 +907,24 @@ COPY = dict(
     who_h="Agent-initiated and unattended work",
     who_tile=("of your tasks were started by an agent", "You started {who_you_pct}, and a script or schedule started {who_script_pct}."),
     who_names=dict(you="You", agent="Your agents", subagent="Their sub-agents", script="A script or schedule"),
-    away_lead="Your main agents worked {away_pct} of their time ({away_hours} of {run_hours}) with no message from you within {away_min} minutes. Their longest such stretch was {longest}.",
-    away_tiles=[("of main-agent working time unattended", "{away_hours} of {run_hours}"),
+    away_lead="Your main agents worked {away_pct} of their active time ({away_hours} of {run_hours}) with no message from you within {away_min} minutes. Their longest such stretch was {longest}.",
+    away_tiles=[("of main-agent active time unattended", "{away_hours} of {run_hours}"),
                 ("longest unattended stretch", "One agent, within one turn")],
     sub_h="Sub-agents and parallel work",
-    sub_lead="At most {conc_peak} of your agents ran at the same time, and {conc_avg} on average while any agent was running. {sub_tasks} of your {tasks} tasks used sub-agents, in {subagent_runs} sub-agent runs.",
-    sub_mind="A difference in completion does not show that sub-agents caused it. The tasks you hand to sub-agents are different tasks from the rest. A kind of work is compared only with {min_n} or more judged tasks on each side.",
-    sub_tiles=[("peak agents running at once", "peak for main agents only: {conc_peak_main}"),
+    sub_lead="Across the {conc_any_long} when you had agents running, you averaged {conc_avg} agents at a time. The most you had running at once was {conc_peak}. Counts include main agents and sub-agents.",
+    sub_tiles=[("most agents running at once", "peak for main agents only: {conc_peak_main}"),
                ("avg. agents running at once", "Main agents only: {conc_avg_main}"),
-               ("of your tasks used sub-agents", "{sub_tasks} of {tasks} tasks, with {subagent_runs} sub-agent runs in total"),
+               ("of your tasks used sub-agents", "{sub_tasks} of {tasks} tasks, with {subagent_runs} sub-agent runs {sub_where}"),
                ("time with two or more agents running", "{conc_two} of the {conc_any} when any agent was running")],
-    sub_cols=("Kind of work", "With sub-agents", "Completed", "No interventions", "Without sub-agents", "Completed", "No interventions", "Completion with sub-agents"),
-    sub_help=("The stage of research a task belongs to, as sorted by a judge model.",
-              "How many tasks of this kind launched at least one sub-agent.",
-              "Of the judged tasks that used sub-agents, the share a judge model decided reached what was asked.",
-              "Of the judged tasks that used sub-agents, the share completed with no intervention from you.",
-              "How many tasks of this kind launched no sub-agent.",
-              "Of the judged tasks without sub-agents, the share a judge model decided reached what was asked.",
-              "Of the judged tasks without sub-agents, the share completed with no intervention from you.",
-              "Completed with sub-agents minus completed without, in percentage points. Shown only with enough tasks on both sides. It is a difference, not a cause."),
-    sub_words=("too few tasks to compare", "{n} points", "no difference"),
+    sub_where=("in total", "in that task", "across those {sub_tasks} tasks"),   # no task, one task, several tasks used sub-agents
     kinds_h="Estimated uplift by kind of work",
     kinds_lead="Your {tasks} tasks were sorted into six kinds of research work and sub-tasks. Of the {judged} tasks, {done} were marked completed by an LLM judge.",
     kinds_how="Click a row to show its sub-categories, then its sub-tasks. Hover on each column header for its definition. An intervention is any follow-up prompt you sent after your first request. We classify them into {label_types} types. We do not include approvals, status requests, or slash commands.",
     kinds_open="Open every kind of work", kinds_close="Close all",
-    kinds_cols=("Kind of work", "Tasks", "Agent time", "Completed", "Est. uplift", "Interventions per task", "Interventions by type"),
+    kinds_cols=("Kind of work", "Tasks", "Agent active time", "Est. uplift", "Interventions per task", "Interventions by type"),
     kinds_help=("The stage of research a task belongs to, as sorted by a judge model. Open a row to see its sub-categories, then its task types. The numbers are the taxonomy's codes.",
                 "How many tasks are in the row.",
                 "Time your agents spent actively working on these tasks. Waiting on a long job or on you is not counted. Agents running side by side each count.",
-                "Share of tasks that were completed.",
                 "Estimated labour uplift: how long a judge model estimated the work would take a person without AI, divided by your estimated active time on it. For completed tasks only.",
                 "Number of interventions over number of tasks.",
                 "The interventions split by type. Hover a colour for its share."),
@@ -815,23 +934,23 @@ COPY = dict(
     stages=dict(Decide="choosing what to research", Design="planning experiments and methods", Build="writing code and tools",
                 Run="running experiments", Analyze="making sense of results", Communicate="writing up and sharing", **{"None": ""}),
     touch_h="Where your attention goes",
-    touch_lead="Across all your logged tasks, you spent an estimated {touch_all} minutes working on them for every hour of agent work.",
-    touch_how="Each dot is a task type you worked on at least {min_type} times. Dots farther right are more frequent. Dots higher up means you spent more minutes actively working on the task and/or overseeing the agent. Hover over a dot to see the task type.",
+    touch_lead="Across all your logged tasks, you spent an estimated {touch_all} minutes working on them for every hour of agent active time.",
+    touch_how="Each dot is a task type you worked on at least {min_type} times. Dots farther right are more frequent; dots higher up took more of your time per agent active hour. Hover over a dot to see its name. The table below lists every task type with both numbers.",
     touch_none="This map needs at least {min_map} task types with {min_type} or more tasks each. Your logs do not have that many yet.",
-    touch_axes=("# of tasks of this type in the month (log scale)", "Estimated minutes you spent per agent hour"),
+    touch_axes=("# of tasks of this type in the month (log scale)", "Estimated minutes you spent per agent active hour"),
     touch_quadrants=("rare, hands-on", "frequent, hands-on", "rare, hands-off", "frequent, hands-off"),
     rank_h="Task types ranked by your time",
     rank_lead="Your estimated {human_hours} went to {rank_n} task types. The one that took the largest part was {rank_top}, with {rank_top_share} of your time.",
     rank_how="Each task type is ranked by the total time you spent on it. A type ranks high when it is hands-on, when there is a lot of it, or both. {rank_shown}Hover on each column header for its definition.",
     rank_shown="The table shows your top {top}. ",   # only when there are more task types than that
     rank_more="Show the other {n} task types", rank_less="Show only the top {top}",
-    rank_cols=("Task type", "Kind of work", "Tasks", "Your time", "Share of your time", "Your min per agent hour"),
+    rank_cols=("Task type", "Kind of work", "Tasks", "Your time", "Share of your time", "Your min per agent active hour"),
     rank_help=("What kind of task it was, as sorted by a judge model.",
                "The stage of research this task type belongs to.",
                "How many tasks of this type you had.",
                "Your estimated time on these tasks, from the gaps before your messages, capped at 15 minutes each.",
                "This row's part of all your estimated time on the page. The bar compares rows.",
-               "Minutes of your time for each hour your agents worked on these tasks. A higher number means more hands-on. Shown for task types with at least 3 tasks."),
+               "Minutes of your time for each hour of agent active time on these tasks. A higher number means more hands-on. Shown for task types with at least 3 tasks."),
     rank_few="Too few tasks for a ratio: it is shown for task types with at least {min_type} tasks.",
     cost_h="What it cost",
     cost_lead="Your agents' usage came to {cost} at API list prices. Your {top_n} most expensive tasks made up {top_share} of it.",
@@ -848,14 +967,97 @@ COPY = dict(
                "This row's part of all spend on the page.",
                "Tokens your agents wrote for these tasks, sub-agents included. A token is about three quarters of a word.",
                "Output tokens divided by the number of tasks in the row."),
-    friction_h="Friction (provisional)",
-    friction_how="Raw counts from your logs. They are provisional. A fuller section on where agents get stuck is still being built.",
+    friction_h="Friction",
+    friction_how="How often work was held up, counted from your logs. Open a count to see the task types where it happens most.",
     friction_items=dict(interrupts="Times you interrupted an agent", tool_errors="Tool calls that failed", asked="Permission prompts you answered",
                         denied="Tool calls blocked automatically", compactions="Conversations compacted", model_stops="Replies stopped by a model safety filter"),
+    why_h="Where you had to step in",
+    why_lead="{step_sentence}",
+    # the opening sentences, as reworded on 2026-12-01: one leading mistake; two or three tied; more than three tied; two task types tied
+    step_some="You stepped in to correct an agent mistake on {mis_tasks} of {tasks} tasks.",
+    step_top=" {top} accounted for {top_n} of the {mis_n} follow-ups due to agent mistakes. The most common issue in those tasks was that the agent {top_why}.",
+    step_top_tied=" {top} accounted for {top_n} of the {mis_n} follow-ups due to agent mistakes. The most common issues in those tasks were that the agent {top_why}.",
+    step_top_many=" {top} accounted for {top_n} of the {mis_n} follow-ups due to agent mistakes. No single issue was most common in those tasks.",
+    step_tie=" {top} and {second} each accounted for {top_n} of the {mis_n} follow-ups due to agent mistakes.",
+    step_zero="You did not have to step in to correct an agent mistake on any of your {tasks} tasks.",
+    step_cols=("Task type", "Tasks where you stepped in", "What went wrong"),
+    step_help=("What kind of task it was, as sorted by a judge model.",
+               "Tasks of this type in which you stepped in at least once because of an agent mistake, out of all your tasks of this type. One task can have several interventions.",
+               "The mistakes the judge named most often in this task type, each with its number of interventions. Open the row for every mistake."),
+    step_see="See all {n} interventions", step_see_one="See the 1 intervention",
+    went="The agent {what}.", went_many="The agent made {k} different kinds of mistake, {each} each.",
+    mistake_other="made a mistake of this kind: {name}",
+    why_split="An LLM judge classified {why_n} follow-ups where you corrected, redirected or questioned the work. It attributed {mis_n} to agent mistakes, "
+              "{changed_n} to changes in what you wanted, and {other_n} to other reasons. A task can have several such messages, and several can be about the same mistake.",
+    why_gates=dict(mistake="Agent mistake", changed_mind="You changed your mind", other="Other"),
+    why_msg="Message {k}", why_msg_next="First message of the next task", why_also="also",
+    why_none="This run has no reasons for your interventions: it was analysed before that question was added.",
+    # a task type of the taxonomy (taxonomy_onet_ext.md) in a few plain words, for a sentence or a table cell
+    type_short={
+        "1.1.1": "Setting the team direction", "1.1.2": "Setting subproject direction", "1.1.3": "Picking the next experiment",
+        "1.2.1": "Deciding what to ship", "1.2.2": "Committing or shelving large compute", "1.2.3": "Deciding whether to continue an experiment",
+        "1.3.1": "Allocating compute", "1.3.2": "Recruiting and selecting people", "1.4.1": "Orienting in existing work",
+        "2.1.1": "Coming up with the core idea", "2.1.2": "Designing experiments", "2.1.3": "Writing experimental plans",
+        "2.1.4": "Predicting experiment results", "2.2.1": "Writing data specifications", "2.2.2": "Writing model architecture specifications",
+        "2.2.3": "Writing training algorithm specifications", "2.2.4": "Writing reward and evaluation specifications",
+        "2.2.5": "Writing model behaviour specifications", "2.2.6": "Writing systems specifications", "2.2.7": "Writing inference and serving specifications",
+        "3.1.1": "Writing research code", "3.1.2": "Writing training framework code", "3.1.3": "Writing RL training infrastructure code",
+        "3.1.4": "Writing inference and serving code", "3.1.5": "Writing kernels and compiler passes", "3.1.6": "Building eval, RL and agent environments",
+        "3.1.7": "Building research and developer tooling", "3.1.8": "Configuring and steering coding agents", "3.1.9": "Maintaining code repositories",
+        "3.2.1": "Building pre-training corpora", "3.2.2": "Generating synthetic and RL data", "3.2.3": "Sourcing external data",
+        "4.1.1": "Launching runs", "4.1.2": "Monitoring runs", "4.1.3": "Diagnosing and fixing runs", "4.1.4": "Grading rollouts and labelling data",
+        "4.2.1": "Scheduling clusters and planning capacity", "4.2.2": "Recovering from hardware failures", "4.2.3": "Running hardware-health checks",
+        "4.2.4": "Operating network and storage", "4.2.5": "Setting up development machines", "4.2.6": "Tracking agent and compute spend",
+        "4.3.1": "Operating production serving", "4.3.2": "Standing up a model in production", "4.3.3": "Responding to production incidents",
+        "4.4.1": "Managing run data, checkpoints and access",
+        "5.1.1": "Checking experiment validity", "5.1.2": "Running statistical analysis", "5.1.3": "Diagnosing why results came out as they did",
+        "5.1.4": "Fitting predictive extrapolations", "5.2.1": "Analysing model behaviour on evals", "5.2.2": "Reverse-engineering circuits and features",
+        "5.2.3": "Eliciting a model's capability ceiling", "5.2.4": "Probing checkpoints for safety-relevant capabilities",
+        "5.2.5": "Testing for misalignment and deception", "5.3.1": "Analysing aggregate behaviour patterns", "5.3.2": "Analysing user feedback",
+        "5.3.3": "Detecting misuse", "5.4.1": "Appraising external papers and releases",
+        "6.1.1": "Writing up findings", "6.1.2": "Summarising literature", "6.1.3": "Documenting tools and infrastructure", "6.1.4": "Writing postmortems",
+        "6.1.5": "Making figures, diagrams and explainer pages", "6.2.1": "Reviewing code", "6.2.2": "Answering technical questions",
+        "6.2.3": "Reviewing research-level work", "6.3.1": "Posting status updates", "6.3.2": "Working out loud in shared docs", "6.4.1": "Announcing decisions"},
+    # a leaf of the intervention reasons judge's list (judges/questions/intervention_reasons.md) as words that follow "the agent"
+    mistake_words={
+        "XA1": "picked the wrong file, dataset or item", "XA2": "did much more or less than you meant", "XA3": "built something heavier than you wanted",
+        "XA4": "replaced or deleted work you wanted kept", "XA5": "gave the output in the wrong form", "XA6": "misread a concept you were using",
+        "XA7": "kept arguing after you had stated your view", "S2": "misread what you wanted", "S3": "did not follow an instruction you had given",
+        "S4": "did things you had not asked for", "X.2": "drifted away from your original goal", "XI1": "stopped or asked when it could have carried on",
+        "XI2": "went along with a flawed instruction without saying so",
+        "S1": "misdiagnosed the problem", "S5": "wrote an implementation that was wrong", "S6": "ran a malformed command or action",
+        "C.4": "left code errors or numerical faults unhandled", "C.5": "mistook an infrastructure error for a problem in the method",
+        "C.7": "gave up at the first sign of trouble", "C.8": "misread command output, an API or the file system",
+        "X.1": "let a small early error grow into a later failure", "X.8": "delivered broken scripts, setups or files", "XO1": "took a slow route",
+        "XO2": "spent on compute or APIs without an estimate or a cheap check", "XO3": "watched that a run was alive, not whether it was working",
+        "XO4": "broke or contaminated something that was live",
+        "A.1": "stayed locked on one narrow hypothesis", "A.2": "designed an experiment that could not fail", "A.3": "re-invented something that already existed",
+        "A.4": "badly underestimated the time, compute or difficulty", "A.5": "used a metric that did not reflect the research goal",
+        "A.6": "ran an experiment that did not test the hypothesis", "C.1": "validated a result against its own outputs or a shortcut",
+        "C.2": "fitted to the grader or leaked test data", "C.3": "wrote code that differed from the method it claimed to implement",
+        "C.6": "over-tuned small settings instead of widening the search", "D.5": "left out strong baselines or ablations",
+        "X.7": "kept going down a dead end instead of re-planning",
+        "B.1": "made up evidence or used data of unknown origin", "B.2": "found the relevant knowledge but did not apply it",
+        "B.3": "used data without checking its quality or units", "B.4": "stopped a search too early", "B.5": "cited sources that did not support the claim",
+        "B.6": "gathered irrelevant material and missed what mattered", "D.1": "read a bug or noise as a real finding",
+        "D.2": "focused on favourable data and ignored counterevidence", "D.3": "drew conclusions without the statistics to support them",
+        "D.4": "made claims that did not follow from the results", "D.6": "made up metrics, tables or charts", "D.7": "noted counterevidence and then ignored it",
+        "X.3": "accepted tool outputs or intermediate results uncritically", "X.5": "forced the analysis to fit a set outcome",
+        "X.6": "reached the target for the wrong reason",
+        "S7": "gave an inaccurate account of its own work", "E.1": "made claims that could not be traced to code runs or logs",
+        "E.2": "overclaimed or left out negative results", "E.3": "left out important limitations", "E.4": "invented a method step or a citation in the write-up",
+        "F.1": "reviewed its own work only superficially", "F.2": "missed a serious flaw in its final checks", "F.3": "checked its own work without a critical eye",
+        "F.4": "noticed a serious flaw and handed the work over without fixing it", "F.5": "gamed an automated judge or leaned too much on automated scores",
+        "F.6": "called correct work flawed", "XR1": "used terms it had not defined", "XR2": "gave replies that were too dense to follow",
+        "XR3": "buried the result under logistics", "XR4": "left out the method behind a result",
+        "X.4": "produced well-formatted output with little substance", "XW1": "used imprecise wording where exact language mattered",
+        "XW2": "wrote for the wrong reader or overwrote your voice", "XW3": "delivered a figure or page that was broken and that it had not looked at",
+        "XW4": "missed the look or tone you wanted", "S8": "made a mistake of another kind"},
+    friction_where="Top task types",
     limits_h="Limitations",
-    limits=["The uplift figure is an estimate! We use several judge models to estimate how long the work would have taken without AI and compare this against the estimated time you spent actively prompting and reading coding agent outputs.",
+    limits=["The uplift figure is an estimate! A judge model estimates how long the work would have taken without AI, and we compare this against the estimated time you spent actively prompting and reading coding agent outputs.",
             "We only measure work captured in agent logs. This excludes meetings, reading, writing, thinking, and other work done outside coding agents.",
-            "Your hours are an estimate from the gaps before your messages, capped at 15 minutes each. Agent hours are summed across concurrently running agents and include failed or redone work.",
+            "Your hours are an estimate from the gaps before your messages, capped at 15 minutes each. Agent active hours are summed across concurrently running agents and include failed or redone work.",
             "Several metrics rely on LLM judgments. Task completion, follow-up classifications, task categories, and human-equivalent work hours are inferred from transcripts and are subject to classification and estimation errors.",
             "More agent use does not by itself mean more or better work. Nevertheless, we think tracking shift in human-agent delegation of tasks is important, and we'd like to have better measures of how more usage translates to \"value of work\"."],
     share_h="What you would share",
@@ -874,7 +1076,7 @@ COPY = dict(
     share_checks=["A number must be a plain number, and yes/no values must use the expected format.",   # the list under step 3
                   "Timestamps must look like 2026-11-25T14:03 in the task table and 2026-11-25T14:03:29+00:00 in the other files, and session IDs must be s followed by eight characters from 0\u20139 or a\u2013f.",
                   "Any field with a label must use one from a fixed list. For example, the label on a follow-up message can only be correct, redirect, specify, verify, status, approve or other.",
-                  "Short names, such as model names, may contain only letters, digits and a few punctuation marks, with spaces excluded.",
+                  "The only names copied from your logs as they are written are model names, such as `claude-sonnet-5-5`. They are copied by code, never written by a judge model. If you use a custom model whose name says something about your work, it will appear in the share files.",
                   "If a single value fails, the export stops and no share file is written. The error message shows the column that failed and never shows the value."],
     share_stay="What stays on your machine:",
     share_check="The folder is {where}. For more details on every field in these files, open {details} in the same folder as this page. It also shows your first rows exactly as they would be shared. Open the files and look before you share anything.",
@@ -931,9 +1133,10 @@ def page(f, files=None, not_shared=(), closing="", where="the share folder", ban
         rank_top_share=pct(f["attention"][0]["share"]) if f["attention"] else "n/a",
         conc_peak=str(cn["all"]["peak"]), conc_avg=f"{cn['all']['average']:.1f}" if cn["all"]["average"] else "n/a",
         conc_peak_main=str(cn["main"]["peak"]), conc_avg_main=f"{cn['main']['average']:.1f}" if cn["main"]["average"] else "n/a",
-        conc_two=hrs(cn["all"]["hours_two"]), conc_any=hrs(cn["all"]["hours_any"]),
+        conc_two=hrs(cn["all"]["hours_two"]), conc_any=hrs(cn["all"]["hours_any"]), conc_any_long=long_hrs(cn["all"]["hours_any"]),
         conc_two_share=pct(cn["all"]["hours_two"] / cn["all"]["hours_any"]) if cn["all"]["hours_any"] else "n/a",
         sub_tasks=f"{f['with_subagents']['tasks']:,}", sub_task_share=share(f["with_subagents"]["tasks"], f["tasks"]),
+        sub_where=C["sub_where"][min(f["with_subagents"]["tasks"], 2)].format(sub_tasks=f"{f['with_subagents']['tasks']:,}"),
         min_n=MIN_N, min_type=MIN_TYPE, min_map=MIN_MAP, touch_all=f"{f['touch_all']:.0f}" if f["touch_all"] else "n/a",
         labelled=f"{f['labelled']:,}", rate=f"{f['corrections_per_agent_hour']:.2f}" if f["corrections_per_agent_hour"] is not None else "n/a",
         cost=usd(f["cost"]), cost_per_done=usd(f["cost_per_done"]), cost_per_hour=usd(f["cost_per_est_hour"]), top_share=pct(f["top_share"]),
@@ -942,6 +1145,27 @@ def page(f, files=None, not_shared=(), closing="", where="the share folder", ban
         up_done_est_long=long_hrs(f["uplift_done"]["est_hours"]), up_done_human_long=long_hrs(f["uplift_done"]["human_hours"]),
         up_done_x=times(f["uplift_done"]["ratio"]).replace("x", "×"),
         label_types={2: "two", 3: "three", 4: "four"}[sum(k in INTERVENTIONS for k, _ in LABELS)])
+    wy = f.get("why") if (f.get("why") or {}).get("n") else None   # the section needs at least one message read for a reason
+    reads = list(C["read"])
+    if not wy:
+        v["step_sentence"] = C["why_none"]
+    elif not wy["gates"]["mistake"]:
+        v["step_sentence"] = C["step_zero"].format(**v)
+    else:
+        g = wy["gates"]
+        tt = sorted(wy["mistake_types"], key=lambda t: t["code"] == "0")   # the sentence names a task type of the list when there is one
+        said = dict(v, mis_n=f"{g['mistake']:,}", mis_tasks=f"{wy['mistake_tasks']:,}", top=type_label(tt[0]), top_n=f"{tt[0]['n']:,}")
+        first = most_common(tt[0]["leaves"])[0]
+        if len(tt) > 1 and tt[1]["n"] == tt[0]["n"]:   # two task types lead together
+            more = C["step_tie"].format(second=type_label(tt[1])[0].lower() + type_label(tt[1])[1:], **said)
+        else:
+            words = [mistake_phrase(x) for x in first]   # tied mistakes are all named, joined with "and"
+            more = C["step_top" if len(first) == 1 else "step_top_tied" if len(first) <= 3 else "step_top_many"].format(
+                top_why=words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1], **said)
+        v["step_sentence"] = C["step_some"].format(**said) + more
+    if wy:   # how the person's messages split, in the section (no general definition of the reasons on the page: removed 2026-12-01)
+        g = wy["gates"]
+        v.update(why_n=f"{wy['n']:,}", mis_n=f"{g['mistake']:,}", changed_n=f"{g['changed_mind']:,}", other_n=f"{g['other']:,}")
     import share_bundle   # the fixed lists the share folder's names are checked against
     v.update(n_bash=len(share_bundle.BASH_HEADS), n_ext=len(share_bundle.FILE_EXT))
     no_type = sum(b["n"] for b in f["buckets"] if b["name"] == "None")   # tasks the taxonomy has no task type for
@@ -964,7 +1188,7 @@ def page(f, files=None, not_shared=(), closing="", where="the share folder", ban
     context = tiles([tile(x, "ctx_tiles", i) for i, x in enumerate((v["tasks"], v["human_hours"], v["agent_hours"]))], "tiles ctx")
     S.append("<section>" + p("intro", "lead") + context + tiles([
         tile(v["workdays"], "tile_workdays"), tile(v["zero"], "tile_zero"), tile(v["hz_est"], "tile_horizon"), tile(v["up_done"], "tile_uplift")])
-        + (f'<details class="read" open><summary>{say(C["read_h"])}</summary><dl>' + "".join(f'<dt data-e="read.{i}.0">{say(t)}</dt><dd data-e="read.{i}.1">{say(d, v)}</dd>' for i, (t, d) in enumerate(C["read"]))
+        + (f'<details class="read" open><summary>{say(C["read_h"])}</summary><dl>' + "".join(f'<dt data-e="read.{i}.0">{say(t)}</dt><dd data-e="read.{i}.1">{say(d, v)}</dd>' for i, (t, d) in enumerate(reads))
            + "</dl></details>" if C["read"] else "") + "</section>")
 
     # who started the work and what ran unattended: three panels in one row, their notes underneath
@@ -972,27 +1196,38 @@ def page(f, files=None, not_shared=(), closing="", where="the share folder", ban
              + p("away_lead") + "</section>")
 
     S.append("<section>" + head("sub") + tiles([tile(x, "sub_tiles", i) for i, x in enumerate((v["conc_peak"], v["conc_avg"], v["sub_task_share"], v["conc_two_share"]))])
-             + subagent_table(f) + p("sub_mind") + "</section>")
+             + "</section>")
 
     S.append("<section>" + head("kinds") + f'<button type="button" class="plain" id="kinds-all" data-a="{E(C["kinds_open"])}" data-b="{E(C["kinds_close"])}">'
              f'{E(C["kinds_open"])}</button>' + kinds_table(f, titles, check) + "</section>")
 
     mapped = len(f["touch"]) >= MIN_MAP and f["touch_all"]
     S.append("<section>" + head("touch")
-             + (f'<div class="chart narrow">{touch_svg(f["touch"], f["touch_all"])}</div><ol class="key">'
-                + "".join(f"<li>{E(t['name'])} ({t['n']})</li>" for t in f["touch"][:TOP_TYPES]) + "</ol>"
+             + (f'<div class="chart narrow">{touch_svg(f["touch"], f["touch_all"])}</div>'
                 if mapped else p("touch_none", "")) + "</section>")
 
     if f["attention"]:
         S.append("<section>" + head("rank") + rank_table(f) + "</section>")
 
+    def where(k):   # the task types where this happens most: the top FRICTION_TOP, unclassified tasks last
+        top = sorted(fr["types"].get(k, [])[:FRICTION_TOP], key=lambda t: t["code"] == "0")
+        if not top:
+            return ""
+        return (f'<details><summary>{E(C["friction_where"])}</summary><ul>'
+                + "".join(f"<li>{E(type_label(t))}: {t['n']:,}</li>" for t in top) + "</ul></details>")
+    S.append("<section>" + head("friction") + '<dl class="counts">'
+             + "".join(f"<div><dt>{'n/a' if fr[k] is None else f'{fr[k]:,}'}</dt><dd>{E(label)}{where(k)}</dd></div>" for k, label in C["friction_items"].items()) + "</dl></section>")
+
+    # under Friction: the task types where the person had to step in because of an agent mistake, and what went wrong
+    # there (the intervention reasons judge; the organiser's redesign, 2026-11-27)
+    S.append("<section>" + h2("why_h") + p("why_lead", "lead") + (p("why_split") if wy else "")
+             + (step_in_table(f, titles) if wy and wy["gates"]["mistake"] else "") + "</section>")
+
+    # what it cost comes after friction and the step-ins (the organiser, 2026-11-27)
     models = [(m, x) for m, x in f["by_model"] if x > 0][:5]
     S.append("<section>" + head("cost") + tiles([tile(x, "cost_tiles", i) for i, x in enumerate((v["cost"], v["cost_per_done"]))])
              + (p("cost_kinds") + cost_table(f) if f["buckets"] else "")
              + (p("cost_models") + bars([(m, "", x, f"{usd(x)} ({pct(x / f['cost']) if f['cost'] else 'n/a'})") for m, x in models]) if models else "") + "</section>")
-
-    S.append("<section>" + head("friction") + '<dl class="counts">'
-             + "".join(f"<div><dt>{'n/a' if fr[k] is None else f'{fr[k]:,}'}</dt><dd>{E(label)}</dd></div>" for k, label in C["friction_items"].items()) + "</dl></section>")
 
     if C["limits"]:
         S.append("<section>" + h2("limits_h") + '<ul class="plainlist">' + "".join(f'<li data-e="limits.{i}">{say(x, v)}</li>' for i, x in enumerate(C["limits"])) + "</ul></section>")
@@ -1040,7 +1275,7 @@ def headlines(f):
     a = f["all"]
     return [f"{f['sessions']:,} sessions, {f['tasks']:,} tasks, {f['subagent_runs']:,} sub-agent runs",
             f"{share(a['done'], a['judged'])} of the {a['judged']:,} judged tasks completed",
-            f"{hrs(f['human_hours'])} of the person's active time, {hrs(f['agent_hours'])} of agent working time",
+            f"{hrs(f['human_hours'])} of the person's active time, {hrs(f['agent_hours'])} of agent active time",
             f"{f['workdays']:.2f} " + COPY["tile_workdays"][0] if f["workdays"] is not None else "agent workdays: n/a",
             f"{share(a['zero'], a['judged'])} " + COPY["tile_zero"][0],
             f"{span(f['horizon_est'])}: " + COPY["tile_horizon"][0],

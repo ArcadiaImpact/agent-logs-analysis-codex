@@ -6,6 +6,7 @@
   },
   "judge": {
     "model": "claude-sonnet-5-5",
+    "openai_model": "gpt-6.2-sol",
     "effort": "medium",
     "episodes_per_call": 40,
     "parallel_calls": 4,
