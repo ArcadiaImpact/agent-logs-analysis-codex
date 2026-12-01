@@ -39,7 +39,8 @@ Writes, under work/ (PRIVATE = holds titles, rationales or transcript text; neve
 
 Settings come from study_config.json (judge model, effort, timeouts; judge.human_time_models: the other models that
 also estimate human time, an empty list for the main judge model only). Set CCUSAGE_JUDGE_API_KEY to bill judge calls to an API key we provide
-instead of your Claude plan; it is passed to the judge calls only.
+instead of your Claude plan; it is passed to the judge calls only. If that key is an OpenAI key the judges are
+requests to OpenAI's API with judge.openai_model (judge_api.py, "The OpenAI path").
 """
 import collections
 import concurrent.futures as cf
@@ -73,6 +74,8 @@ QUESTIONS = os.path.join(W, "judged_questions.jsonl")
 SUPERSEDED = os.path.join(W, "judged_superseded.jsonl")   # answers that no longer belong to the current tasks: kept for their cost only
 CONTINUATIONS = os.path.join(W, "continuations.jsonl")
 RUN_LOG = os.path.join(W, "run_log.jsonl")                                    # per step run: seconds, cost, calls (numbers only)
+LEDGER = os.path.join(W, "judge_ledger.jsonl")                                 # every judge request the API answered, used or not: model, token counts, cost (numbers only)
+LEDGER_TOKENS = ("input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens")
 FAILURES = os.path.join(W, "judge_failures.jsonl")                            # every failed judge attempt, with its cost (PRIVATE: errors can quote the judge)
 COVERAGE = os.path.join(W, "coverage.jsonl")
 QUESTION_SCOPE = os.path.join(W, "questions_scope.json")                       # null = every task; else the task ids asked                                  # per task: how well the judges could see it
@@ -104,7 +107,7 @@ def jl(path):
 
 def judged_by():
     """Which model and effort made a judge record (kept on every record, for cost and comparison across judges)."""
-    return dict(model=cc.JUDGE_MODEL, effort=cc.JUDGE_EFFORT, via="api")   # via: `claude -p` records (before 2026-11-27) have none
+    return dict(model=judge_model(), effort=cc.JUDGE_EFFORT, via="api")   # via: `claude -p` records (before 2026-11-27) have none
 
 
 def append(path, lock, rec):
@@ -152,7 +155,7 @@ def scrub(text):
 
 
 # ---------------------------------------------------------------- how many judge calls run at once
-# A judge call is one request to the Messages API (judge_api.py). Until 2026-11-27 it was a `claude -p` program of 170
+# A judge call is one request to Claude's or OpenAI's API (judge_api.py). Until 2026-11-27 it was a `claude -p` program of 170
 # to 190 MB, the pools nest (4 tasks, and per task the remaining questions and models at once), and 24 and more of them
 # ran together: an 8 GB machine was killed by the operating system. A request costs almost no memory, so what limits the
 # calls now is the account's rate limit: one cap over every pool, halved when the API says it is rate-limited.
@@ -267,13 +270,61 @@ GATE = JudgeGate()
 def judge_key():
     """The API key the judges are billed to: CCUSAGE_JUDGE_API_KEY, or ANTHROPIC_API_KEY outside the skill. With
     CCUSAGE_REQUIRE_JUDGE_KEY set (the skill sets it) only the first counts: the participant's own key is never used.
-    No key, no call: the judges do not run on a Claude login (they did, through `claude -p`, until 2026-11-27)."""
+    No key, no call: the judges do not run on a Claude login (they did, through `claude -p`, until 2026-11-27).
+    An OpenAI key counts only as CCUSAGE_JUDGE_API_KEY: OPENAI_API_KEY is never read, so having one set in a shell
+    does not send log text to OpenAI."""
     key = os.environ.get("CCUSAGE_JUDGE_API_KEY")
     if not key and not os.environ.get("CCUSAGE_REQUIRE_JUDGE_KEY"):
         key = os.environ.get("ANTHROPIC_API_KEY")
     if not key:
         raise KeyRefused("no judge API key: set CCUSAGE_JUDGE_API_KEY (the judges are billed to it; they do not run on a Claude login)")
     return key
+
+
+def judge_provider():
+    """'anthropic' or 'openai': whose API the judges call, from the judge key (judge_api.provider_of). Without a key
+    (steps that make no call, and tests with a stand-in judge) it is Anthropic's unless CCUSAGE_JUDGE_PROVIDER says otherwise."""
+    try:
+        return judge_api.provider_of(judge_key())
+    except KeyRefused:
+        return judge_api.provider_of("")
+    except judge_api.BadKey as e:   # the key and CCUSAGE_JUDGE_PROVIDER name different companies: the run stops
+        raise KeyRefused(str(e)) from None
+
+
+def judge_model():
+    """The main judge model: judge.model in study_config.json, or judge.openai_model when the key is an OpenAI key."""
+    return cc.CFG["judge"]["openai_model"] if judge_provider() == "openai" else cc.JUDGE_MODEL
+
+
+JUDGE_FILES = (JUDGED_TASKS, JUDGED_SUB, QUESTIONS, OUTPUTS, LASTING1, LASTING2)   # the answers in use (not superseded ones or failures)
+
+
+def judged_models():
+    """How many of the judge answers in use each model gave."""
+    return collections.Counter(r["model"] for f in JUDGE_FILES for r in jl(f) if r.get("model"))
+
+
+def judged_model():
+    """The model that gave most of the judge answers in use: what a report says judged it (the report step has no key
+    to tell it). The configured model when nothing is judged yet."""
+    top = judged_models().most_common(1)
+    return top[0][0] if top else judge_model()
+
+
+def check_one_provider():
+    """Stop when the results folder holds answers from the other company's models than the key now set: a person's
+    tasks must not be judged half by Claude and half by an OpenAI model. Does nothing without a key."""
+    try:
+        judge_key()
+    except KeyRefused:
+        return
+    mine = judge_provider()
+    other = sorted(m for m in judged_models() if judge_api.provider_of_model(m) not in (None, mine))
+    if other:
+        raise SystemExit(f"this results folder was judged with {', '.join(other)}, and the key now set is {judge_api.NAMES[mine]} key. "
+                         "Answers from two companies' models are not mixed. Use the same kind of key as before, or run "
+                         "`estimate` again to start a new results folder.")
 
 
 def _busy(status):
@@ -284,12 +335,12 @@ def _busy(status):
 
 
 def judge_call(system, schema, prompt, timeout=None, model=None, usage=False):
-    """One judge call: one request to the Messages API (judge_api.py), no tools. Returns the answer and what the call
-    cost at the list prices in study_config.json; with usage=True also the API's token counts (to check prompt-cache
-    reads)."""
+    """One judge call: one request to Claude's or OpenAI's API (judge_api.py; the key decides which), no tools.
+    Returns the answer and what the call cost at the list prices in study_config.json; with usage=True also the API's
+    token counts under Claude's names (to check prompt-cache reads)."""
     system, prompt = scrub(system), scrub(prompt)   # key-like text is replaced before anything goes to a judge
     system, prompt = system.replace("\x00", ""), prompt.replace("\x00", "")   # a NUL in log text (2026-11-27)
-    key, model = judge_key(), model or cc.JUDGE_MODEL
+    key, model = judge_key(), model or judge_model()
     try:
         with GATE:   # waits while the cap on calls in flight is reached
             out, u = judge_api.call(system, schema, prompt, model, cc.JUDGE_EFFORT, timeout or cc.CFG["judge"]["timeout_seconds"],
@@ -300,10 +351,34 @@ def judge_call(system, schema, prompt, timeout=None, model=None, usage=False):
         raise KeyRefused(str(e)) from None
     except judge_api.ApiError as e:
         _TL.cost = cc.price(model, e.usage) or 0.0 if e.usage else 0.0   # an answer that could not be used was still paid for
+        _ledger(model, e.usage, _TL.cost, False)
         raise RuntimeError(f"judge error: {e}") from None
     cost = cc.price(model, u) or 0.0
     _TL.cost = cost   # spent even if the answer is then rejected
+    _ledger(model, u, cost, True)
     return (out, cost, u) if usage else (out, cost)
+
+
+_LEDGER_LOCK = threading.Lock()
+
+
+def _ledger(model, u, cost, ok):
+    """One line in work/judge_ledger.jsonl for a judge request the API answered, and so billed, whether or not its
+    answer was used: the model, the token counts the API reported (under Claude's names for both companies) and their
+    cost at the list prices in study_config.json. Numbers only. This is what the analysis itself cost (analysis_cost):
+    a judge record can be dropped or replaced later, the request was still paid for."""
+    if not u:
+        return
+    tokens = {k: int(u.get(k) or 0) for k in LEDGER_TOKENS}
+    tokens["cache_creation_1h_input_tokens"] = int((u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0)
+    rec = dict(at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), model=model, ok=bool(ok), cost=round(cost or 0.0, 6), **tokens)
+    if u.get("reasoning_tokens"):
+        rec["reasoning_tokens"] = int(u["reasoning_tokens"])   # OpenAI: part of output_tokens, not added to it
+    try:
+        with _LEDGER_LOCK, open(LEDGER, "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass   # the cost is still on the judge record
 
 
 class UsageLimit(RuntimeError):
@@ -343,7 +418,7 @@ def record_failure(key, what, err, cost):
     with _FAIL_LOCK:
         _FAILS.setdefault(FAILURES, collections.Counter(x["key"] for x in jl(FAILURES)))[key] += 1
         with open(FAILURES, "a") as fh:
-            fh.write(json.dumps(dict(key=key, what=what, error=str(err)[:500], cost=cost, model=cc.JUDGE_MODEL,
+            fh.write(json.dumps(dict(key=key, what=what, error=str(err)[:500], cost=cost, model=judge_model(),
                                      at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))) + "\n")
 
 
@@ -899,6 +974,29 @@ def plan_chunks(se, tx):
     return plans
 
 
+def check_answer(item, props, what):
+    """Raise (so the call is retried) when an answer holds a value its schema does not allow: a value off an enum list, a
+    yes/no that is not true or false, or a list item off its list. The schema is not enforced in "tool" answer mode, and
+    such values stopped exports at the privacy check (2026-11-27, 2026-11-30). An empty string where a list belongs is
+    taken as an empty list (stage 2 writes '' for no artefacts now and then). The one-question judges check their
+    answers in parse_answer."""
+    for k, p in props.items():
+        if "enum" not in p and p.get("type") != "boolean" and "enum" not in (p.get("items") or {}):
+            continue
+        if k not in item:
+            raise RuntimeError(f"{what}: no {k}")
+        v = item[k]
+        if p.get("type") == "array":
+            if v in ("", None):
+                item[k] = v = []
+            if not isinstance(v, list) or any(x not in p["items"]["enum"] for x in v):
+                raise RuntimeError(f"{what}: {k} {str(v)[:60]!r} not allowed")
+        elif p.get("type") == "boolean" and not isinstance(v, bool):
+            raise RuntimeError(f"{what}: {k} {str(v)[:60]!r} is not true or false")
+        elif "enum" in p and v not in p["enum"]:
+            raise RuntimeError(f"{what}: {k} {str(v)[:60]!r} not allowed")
+
+
 def fix_tasks(tasks, n, subagent=False, first_part=True):
     """Tasks as a contiguous cover of turns 1..n, starting at 1 (the judge may leave gaps or repeat a start), with the
     label rules the prompt states: continues_previous only on the first task, never together with new_ask; a
@@ -985,6 +1083,8 @@ def judge_units(units, out_path, subagent, context_of, label):
                 tasks = fix_tasks(out["tasks"], len(chunk), subagent, key.endswith(":0"))
                 if not tasks:
                     raise RuntimeError("empty task list")
+                for t in tasks:
+                    check_answer(t, schema["properties"]["tasks"]["items"]["properties"], f"task judge on {key}")
                 return tasks, cost, u
             try:
                 tasks, cost, u = with_retries(once, f"task judge on {key}", f"tasks:{key}|{sig(key)}")
@@ -1002,7 +1102,7 @@ def judge_units(units, out_path, subagent, context_of, label):
         return spent
 
     todo = sum(1 for p in plans for k, _ in p if k not in done)
-    print(f"{label}: {todo} call(s) to make with {cc.JUDGE_MODEL} ({cc.JUDGE_EFFORT}); already done: {len(done)}", flush=True)
+    print(f"{label}: {todo} call(s) to make with {judge_model()} ({cc.JUDGE_EFFORT}); already done: {len(done)}", flush=True)
     return run_parallel(run_unit, plans, cc.CFG["judge"]["parallel_calls"], label)
 
 
@@ -1261,20 +1361,44 @@ def by_person(e):
     return e.get("initiator", "person") == "person"
 
 
-def _human_parts(eps_in_session):
-    out, prev_end = {}, None
+def _gaps(eps_in_session):
+    """For each turn of one session a person started, in order: (turn, its start, minutes since the agent's last
+    activity in the session). The gap is as measured: no cap, no floor, below zero when the message was sent while the
+    agent was still working, None for the session's first turn."""
+    prev_end = None
     for e in sorted(eps_in_session, key=lambda e: e["ts"]):
         t = cc.P(e["ts"])
-        if not by_person(e):
-            ends = [cc.P(b) for _, b in e["spans"]]
-            prev_end = max(ends) if ends else t
-            continue
-        g = HUMAN_FLOOR_MIN if prev_end is None else max(HUMAN_FLOOR_MIN, min((t - prev_end).total_seconds() / 60, HUMAN_CAP_MIN))
-        w = min((e["main_split"]["waiting_you"] + e["sub_split"]["waiting_you"]) * 60, HUMAN_CAP_MIN)
-        out[e["id"]] = (g, w, t)
+        if by_person(e):
+            yield e, t, None if prev_end is None else (t - prev_end).total_seconds() / 60
         ends = [cc.P(b) for _, b in e["spans"]]
         prev_end = max(ends) if ends else t
+
+
+def _human_parts(eps_in_session):
+    out = {}
+    for e, t, raw in _gaps(eps_in_session):
+        g = HUMAN_FLOOR_MIN if raw is None else max(HUMAN_FLOOR_MIN, min(raw, HUMAN_CAP_MIN))
+        w = min((e["main_split"]["waiting_you"] + e["sub_split"]["waiting_you"]) * 60, HUMAN_CAP_MIN)
+        out[e["id"]] = (g, w, t)
     return out
+
+
+def human_gaps_raw(eps):
+    """The two gaps human active time is built from, as measured (no cap, no floor, no scaling for parallel sessions),
+    so that other definitions of human time can be tried on shared data later (the organiser, 2026-11-30). Per turn a person
+    started: gap = minutes since the agent's last activity in the same session (None for the session's first turn;
+    below zero when the message was sent while the agent was still working); prev_prompt = minutes since the person's
+    previous message in any session (None for the first one in the data). Turns nobody typed have neither."""
+    by_s = collections.defaultdict(list)
+    for e in eps:
+        by_s[e["session"]].append(e)
+    gap, when = {}, {}
+    for se in by_s.values():
+        for e, t, raw in _gaps(se):
+            gap[e["id"]], when[e["id"]] = raw, t
+    order = sorted(when, key=lambda i: when[i])
+    prev = {i: (when[i] - when[p]).total_seconds() / 60 for p, i in zip(order, order[1:])}
+    return {i: dict(gap=gap[i], prev_prompt=prev.get(i)) for i in when}
 
 
 def human_minutes_all(eps):
@@ -1325,7 +1449,7 @@ def _clip_nl(s, n):
 # ---------------------------------------------------------------- lasting outcome, per ask (judges/lasting.md)
 
 HINT_RULES = [   # (artefact kind, pattern in a shell command)
-    ("commit", r"\bgit\s+(-C\s+\S+\s+)?commit\b"), ("commit_pushed", r"\bgit\s+(-C\s+\S+\s+)?push\b"),
+    ("commit_pushed", r"\bgit\s+(-C\s+\S+\s+)?push\b"),
     ("pr_opened", r"\bgh\s+pr\s+create\b"), ("pr_merged", r"\bgh\s+pr\s+merge\b"),
     ("data_published", r"\b(huggingface-cli\s+upload|hf\s+upload|push_to_hub|gsutil\s+(-m\s+)?cp|gcloud\s+storage\s+cp|aws\s+s3\s+(cp|sync)|wandb\s+artifact)"),
     ("message_posted", r"hooks\.slack\.com|chat\.postMessage"),
@@ -1335,7 +1459,7 @@ DOC_EXT, FIG_EXT = (".md", ".tex", ".pdf", ".docx", ".rst"), (".png", ".svg", ".
 
 
 def artefact_hints(turns):
-    """What a target's own tool calls suggest it produced, for the lasting judge to confirm or reject: commits, pushes,
+    """What a target's own tool calls suggest it produced, for the lasting judge to confirm or reject: pushes,
     pull requests, uploads and messages from shell commands; documents and figures from the files written; messages
     from tools whose name says they post one. Returns [kind, short detail] pairs, at most 4 per kind."""
     out, per = [], collections.Counter()
@@ -1486,7 +1610,7 @@ def step_lasting():
     lock = threading.Lock()
     print(f"lasting: {len(targets)} research task(s) to judge"
           + (f" ({sum(len(v) for v in days.values())} on the chosen days)" if env else "")
-          + f"; stage 1: {len(batches)} call(s), {len(todo1)} to make with {cc.JUDGE_MODEL}", flush=True)
+          + f"; stage 1: {len(batches)} call(s), {len(todo1)} to make with {judge_model()}", flush=True)
 
     def one1(item):
         key, b, prompt, sig, n_ev = item
@@ -1496,6 +1620,8 @@ def step_lasting():
             got = {v["task_id"]: v for v in out["verdicts"]}
             if sorted(got) != sorted(t["task_id"] for t in b):
                 raise RuntimeError(f"verdicts for {sorted(got)}, expected {sorted(t['task_id'] for t in b)}")
+            for t, v in got.items():
+                check_answer(v, LASTING1_SCHEMA["properties"]["verdicts"]["items"]["properties"], f"lasting stage 1 {t}")
             return got, cost
         try:
             got, cost = with_retries(once, f"lasting stage 1 {key}", f"lasting1:{key}|{sig}")
@@ -1572,8 +1698,12 @@ def step_lasting():
           f"{len(todo2)} to judge", flush=True)
 
     def one2(t):
+        def once():
+            out, cost = judge_call(system2, LASTING2_SCHEMA, p2[t], timeout=900)
+            check_answer(out, LASTING2_SCHEMA["properties"], f"lasting stage 2 {t}")
+            return out, cost
         try:
-            out, cost = with_retries(lambda: judge_call(system2, LASTING2_SCHEMA, p2[t], timeout=900), f"lasting stage 2 {t}",
+            out, cost = with_retries(once, f"lasting stage 2 {t}",
                                      f"lasting2:{t}|{sig2[t]}")
         except GaveUp as ex:   # stage 1's verdict stands
             print(f"lasting stage 2: {ex}", flush=True)
@@ -2163,6 +2293,20 @@ def reason_codes(prompt):
     return set(re.findall(r"^- `([A-Z0-9.]+)`", prompt, re.M))
 
 
+def reason_tree(prompt):
+    """The failure tree of the intervention reasons prompt, in its order: [(branch name, [(leaf code, leaf name)])],
+    from its "Branch N, name:" lines and the leaf lines under each. The report names the judge's codes with it."""
+    tree = []
+    for line in prompt.splitlines():
+        b = re.match(r"Branch \d+, ([^:]+):", line)
+        leaf = re.match(r"- `([A-Z0-9.]+)` ([^:]+):", line)
+        if b:
+            tree.append((b.group(1).strip(), []))
+        elif leaf and tree:
+            tree[-1][1].append((leaf.group(1), leaf.group(2).strip()))
+    return tree
+
+
 def parse_reasons(a, targets, codes):
     """The intervention reasons answer (one "k: gate / primary / secondary, ..." line per message) as a list of
     {k, label, gate, primary, secondary}; raises if it does not fit (the call is then retried). label is the
@@ -2218,18 +2362,20 @@ def intervention_extras(items, typed):
 
 
 def human_time_panel():
-    """The models asked for a human-time estimate. By default the main judge model alone (one estimate per task; Angel,
+    """The models asked for a human-time estimate. By default the main judge model alone (one estimate per task; the organiser,
     2026-11-27, for the pilot of the merged pipeline). With CCUSAGE_HUMAN_TIME_PANEL=1 also the models in
-    judge.human_time_models, whose estimates are averaged with it (geometric mean)."""
+    judge.human_time_models, whose estimates are averaged with it (geometric mean); only those the key can call, so
+    with an OpenAI key the Claude models on that list are left out."""
     extra = cc.CFG["judge"].get("human_time_models") if os.environ.get("CCUSAGE_HUMAN_TIME_PANEL") == "1" else None
-    return list(dict.fromkeys([cc.JUDGE_MODEL] + list(extra or [])))
+    mine = judge_provider()
+    return list(dict.fromkeys([judge_model()] + [m for m in extra or [] if judge_api.provider_of_model(m) == mine]))
 
 
 def human_time_estimates():
     """Task id -> {model: hours}, for the models of the panel (the latest answer per task and model)."""
     panel, out = set(human_time_panel()), collections.defaultdict(dict)
     for x in jl(QUESTIONS):
-        m = x.get("model") or cc.JUDGE_MODEL
+        m = x.get("model") or judge_model()
         if x.get("question") in ("human_time", OTHER_MODEL) and m in panel:
             out[x["task_id"]][m] = x["value"]
     return out
@@ -2300,7 +2446,7 @@ def ask_questions(only, out_path, label):
     todo = [r for r in rows if (only is None or r["task_id"] in only) and any(stale(r["task_id"]))]
     lock = threading.Lock()
     tally = {m: [0, 0] for m in others}   # per other model: calls that worked, calls that failed
-    print(f"{label}: {len(rows) if only is None else len(only)} task(s) x {len(QUESTION_NAMES)} question(s); {len(todo)} task(s) to judge with {cc.JUDGE_MODEL}"
+    print(f"{label}: {len(rows) if only is None else len(only)} task(s) x {len(QUESTION_NAMES)} question(s); {len(todo)} task(s) to judge with {judge_model()}"
           + (f"; human time also from {', '.join(others)}" if others else ""), flush=True)
 
     def ask(r, q):
@@ -2581,6 +2727,11 @@ def doctor():
                   "each is a judge naming a task that is not later; read them if many")
     fails = jl(FAILURES)
     check("failed judge attempts", len(fails), True, "small", f"${sum(x.get('cost', 0) or 0 for x in fails):.2f}" if fails else "")
+    led = jl(LEDGER)
+    if led:   # the cost on the judge records should all be in the ledger of answered requests (analysis_cost)
+        gap = round(sum(judge_cost().values()) - sum(r.get("cost") or 0.0 for r in led), 2)
+        check("dollars on judge records that the ledger of API answers does not have", max(gap, 0.0), gap <= 0.01, "0",
+              "part of this folder was judged before the ledger existed" if gap > 0.01 else "")
     return checks
 
 
@@ -2823,6 +2974,35 @@ def judge_cost():
     return {name: round(sum(r.get("cost", 0.0) or 0.0 for f in fs for r in jl(f)), 2) for name, fs in paths.items()}
 
 
+def analysis_cost():
+    """What the analysis itself cost, in total and by model: {usd, calls, from_api_usage, by_model: {model: {usd, calls,
+    token counts}}}. Counted from the ledger of every judge request the API answered (work/judge_ledger.jsonl): the
+    API's own token counts, priced at the list prices in study_config.json, so it follows the model and the company
+    whose key was used. A results folder judged, even in part, before the ledger existed (2026-11-30) has judge records
+    that cost more than its ledger shows: then the records' own costs are used, without token counts
+    (from_api_usage false). The figure is at list prices: an organisation's discount or a batch rate is not known here."""
+    recorded = sum(judge_cost().values())
+    by = {}
+    for r in jl(LEDGER):
+        m = by.setdefault(r["model"], dict(usd=0.0, calls=0, **{k: 0 for k in LEDGER_TOKENS}))
+        m["usd"] += r.get("cost") or 0.0
+        m["calls"] += 1
+        for k in LEDGER_TOKENS:
+            m[k] += r.get(k) or 0
+    from_api = bool(by) and sum(m["usd"] for m in by.values()) >= recorded - 0.005
+    if not from_api:
+        by = {}
+        for f in JUDGE_FILES + (FAILURES, SUPERSEDED):
+            for r in jl(f):
+                if r.get("cost"):
+                    m = by.setdefault(r.get("model") or judged_model(), dict(usd=0.0, calls=0))
+                    m["usd"] += r["cost"]
+                    m["calls"] += 1
+    for m in by.values():
+        m["usd"] = round(m["usd"], 4)
+    return dict(usd=round(sum(m["usd"] for m in by.values()), 2), calls=sum(m["calls"] for m in by.values()), from_api_usage=from_api, by_model=by)
+
+
 def judge_calls():
     """Judge records with a call so far, per file (for the run log)."""
     files = {"tasks": JUDGED_TASKS, "questions": QUESTIONS, "outputs": OUTPUTS, "lasting": LASTING1, "lasting stage 2": LASTING2,
@@ -2836,6 +3016,7 @@ def main(argv):
     bad = [s for s in steps if s not in STEPS]
     if bad:
         raise SystemExit(f"unknown step(s) {bad}; steps are: {' '.join(STEPS)}")
+    check_one_provider()
     for s in steps:
         print(f"=== {s}", flush=True)
         before, n_before, t0 = judge_cost(), judge_calls(), time.time()
@@ -2844,7 +3025,7 @@ def main(argv):
         with open(RUN_LOG, "a") as fh:   # for predicting cost and time from log size later (JUDGE_COSTS.md)
             fh.write(json.dumps(dict(step=s, at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                                      seconds=round(time.time() - t0, 1), parallel_calls=cc.CFG["judge"]["parallel_calls"],
-                                     model=cc.JUDGE_MODEL, effort=cc.JUDGE_EFFORT,
+                                     model=judge_model(), effort=cc.JUDGE_EFFORT,
                                      cost={k: round(after[k] - before.get(k, 0), 2) for k in after if after[k] != before.get(k, 0)},
                                      calls={k: n_after[k] - n_before.get(k, 0) for k in n_after if n_after[k] != n_before.get(k, 0)})) + "\n")
     c = judge_cost()
