@@ -8,7 +8,7 @@ You need Codex, Python 3.12 or later, and the API key your organisation gave you
    > Use $analyze-my-logs to run the Arcadia handoff study on my local logs.
 
 3. Setting up takes around 5 minutes. When Codex gives you the `key-save` command, run it in a separate terminal window and paste the key at the hidden prompt. Keep the key out of chat. When it says Saved, return to Codex and type “done”.
-4. Codex then shows how long the analysis will take and what it will cost. Your final yes starts it. You don't need to watch it, but keep the machine on and awake, with the Codex window open, until it finishes.
+4. Codex then shows how long the analysis will take and what it will cost. Your final yes starts it. You don't need to watch it, but keep the machine on and awake, with the Codex window open, until it finishes. While it runs, a page in your browser shows roughly how far it has got and how long is left, and you can ask Codex how it is going.
 
 Run the skill on the machine where your logs are stored, including the remote machine if you ran Codex there over SSH (ideally inside `tmux` or `screen`, so the analysis keeps running if your connection drops). The default intake covers 30 days of local Codex and Claude Code logs.
 
