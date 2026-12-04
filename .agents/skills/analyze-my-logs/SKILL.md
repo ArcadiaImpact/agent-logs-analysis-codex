@@ -80,7 +80,9 @@ Slack connector).
    `estimate`. Your whole next message is the text it printed between the lines
    `---- message for the participant ----` and `---- end ----`, copied exactly in the same way as the opening text. Do
    not show the marker lines. Wait for their answer. This is the final yes: if it is no, run `key-delete`, say that the
-   key has been removed from this machine, and stop.
+   key has been removed from this machine, and stop. The one exception: if the message suggested **check my setup** and
+   they want to do that, keep the key, follow this repository's `check-my-setup` skill
+   (`.agents/skills/check-my-setup/SKILL.md`), and when it is done run `estimate` again and continue from here.
 
 4. **Analyse.** Run `analyze` in the background if you can; it can take from minutes to hours. Then run
    `progress --open`: it opens a page in their browser that shows how far the analysis has got, when it can. Your whole

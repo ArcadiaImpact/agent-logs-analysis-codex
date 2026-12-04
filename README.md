@@ -14,4 +14,6 @@ Run the skill on the machine where your logs are stored, including the remote ma
 
 The private report and share ZIP are saved under `~/ai-log-research-codex/` by default. Inspect the ZIP before sharing it using the study team's instructions.
 
-[Skill instructions](.agents/skills/analyze-my-logs/SKILL.md)
+If your instructions mostly reach your agents some other way than by typing into them (a message board, a chat bridge, an orchestrator or scripts, or another setup), first type `Use $check-my-setup` in a new Codex session in the same workspace. It takes about 10 minutes, costs nothing, and saves a few rules on this machine so that the study counts your messages as yours.
+
+[Skill instructions](.agents/skills/analyze-my-logs/SKILL.md) · [Check my setup](.agents/skills/check-my-setup/SKILL.md)
