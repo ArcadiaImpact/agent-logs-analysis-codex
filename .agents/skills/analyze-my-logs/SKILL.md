@@ -76,7 +76,8 @@ Slack connector).
    asking. If it is OpenAI's API, ask them to confirm that they are fine with it before you go on; if they are not,
    run `key-delete` and stop.
 
-3. **Estimate, and the final yes.** Run `estimate`. Your whole next message is the text it printed between the lines
+3. **Estimate, and the final yes.** What `key-check` printed goes in a short message of its own first. Then run
+   `estimate`. Your whole next message is the text it printed between the lines
    `---- message for the participant ----` and `---- end ----`, copied exactly in the same way as the opening text. Do
    not show the marker lines. Wait for their answer. This is the final yes: if it is no, run `key-delete`, say that the
    key has been removed from this machine, and stop.
