@@ -1,6 +1,6 @@
 # Arcadia handoff study for Codex
 
-You need Codex, Python 3.12 or later, and the API key your organisation gave you for this study (Arcadia Impact reimburses your organisation).
+You need Codex, Python 3.12 or later, and your study API key: your organisation gives it to you or, if you signed up on your own, you get it from Arcadia Impact on the study website. Arcadia Impact covers the cost.
 
 1. Clone this repository and open the checkout as your Codex workspace. You can ask Codex to clone `https://github.com/ArcadiaImpact/agent-logs-analysis-codex` and give you the local folder path.
 2. Start a new Codex session in that workspace and type:
