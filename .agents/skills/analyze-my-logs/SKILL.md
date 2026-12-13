@@ -54,7 +54,7 @@ Slack connector).
    **How it works:**
 
    - **Your logs stay on this machine.** Raw logs never reach the Arcadia Impact Alignment Team.
-   - **API cost.** To label your work, the text of your logs is sent to the API of the company that issued your study API key: Anthropic's for an Anthropic key, OpenRouter's for an OpenRouter key (it passes the text on to Anthropic only; Anthropic may keep it for a limited time under its standard API terms), OpenAI's for an OpenAI key. Text that looks like a password or API key is removed first. Arcadia Impact covers the cost, so it costs you nothing.
+   - **API cost.** To label your work, the text of your logs is sent to the API of the company that issued your study API key: Anthropic's for an Anthropic key, OpenRouter's for an OpenRouter key (it passes the text on to Anthropic only; Anthropic may keep it for a limited time under its standard API terms), OpenAI's for an OpenAI key. Common API key and token formats, and values written next to names like `password` or `secret`, are replaced first. This is best-effort: a secret written in an unusual form can still be sent. Arcadia Impact covers the cost, so it costs you nothing.
 
    **Outputs:**
 
