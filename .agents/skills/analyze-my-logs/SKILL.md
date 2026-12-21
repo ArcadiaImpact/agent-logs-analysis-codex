@@ -140,5 +140,5 @@ Slack connector).
 
    Then tell them, in plain words, that **working copies stay on this machine** in the `all_outputs/work` folder: the
    text of their sessions, their prompts, task titles and the judges' answers. They are never shared. Once they have
-   uploaded the zip (or decided not to), they can delete them by typing `Use $clean-up-my-study-files` in a new Codex
-   session in the same workspace; their report and the zip stay. Do not delete anything yourself.
+   uploaded the zip (or decided not to), they can delete them by typing `Use $clean-up-my-study-files` in this session,
+   or in a new Codex session in the same workspace; their report and the zip stay. Do not delete anything yourself.
